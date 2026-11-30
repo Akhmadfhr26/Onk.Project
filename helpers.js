@@ -28,7 +28,9 @@ function escapeHtml(str) {
 function warnaStatus(status) {
   var warna = {
     'Tertunda': '#E23B57', 'Sudah Kemo': '#1E9C6B', 'Hari Ini': '#0E9488', 'Belum Kemo': '#7C8CA0',
-    'Menunggu Verifikasi': '#F5A524', 'Ditolak': '#8A94A6'
+    'Menunggu Verifikasi': '#F5A524', 'Ditolak': '#8A94A6',
+    // status jadwal farmasi (penandaan harian & tertunda) — tambahan, tidak mengubah warna yang lama
+    'Tertunda Otomatis': '#D9480F', 'Tertunda Arsip': '#8A94A6', 'Dihentikan': '#5B6475'
   };
   return warna[status] || '#7C8CA0';
 }
