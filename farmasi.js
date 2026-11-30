@@ -71,15 +71,250 @@ var allSchedulesCache = null;
 var daftarNamaObatSharedCache = null;
 
 // =====================================================================
+// STATUS JADWAL — penandaan harian & pasien tertunda
+//
+// Status disimpan di kolom schedules.status (lihat migrasi_status_jadwal.sql):
+//   terjadwal | selesai | tertunda | dibatalkan
+// Status yang DITAMPILKAN dihitung oleh kodeStatusJadwal() — satu-satunya
+// tempat aturan status. Jadwal berstatus 'terjadwal' yang tanggalnya sudah
+// lewat otomatis dibaca sebagai "Tertunda Otomatis" (pasien tidak diklik
+// "Sudah Kemo" pada harinya). Ini dihitung saat data dibaca, TIDAK ditulis
+// ke database.
+//
+// Kode status:
+//   selesai    -> "Sudah Kemo"        (diklik farmasi / hasil migrasi)
+//   hariini    -> "Hari Ini"          (terjadwal hari ini, belum ditandai)
+//   belum      -> "Belum Kemo"        (terjadwal, tanggal akan datang)
+//   tertunda   -> "Tertunda"          (ditandai manual, belum ada tanggal baru)
+//   otomatis   -> "Tertunda Otomatis" (lewat tanggal, tidak ditandai)
+//   arsip      -> "Tertunda Arsip"    (tertunda dari data lama sebelum go-live;
+//                                      diabaikan dari perencanaan)
+//   dihentikan -> "Dihentikan"        (dibatalkan, riwayat tetap ada)
+// =====================================================================
+var PROYEKSI_TUNDA_HARI = 3;            // pasien tertunda diproyeksikan ke hari ini + N
+var PERINGATAN_UMUR_TUNDA_HARI = 14;    // peringatan dashboard bila tertunda lebih lama dari ini
+
+var sertakanProyeksiTunda = true;       // saklar di tab Kebutuhan Obat
+
+var LABEL_STATUS_JADWAL = {
+  selesai: 'Sudah Kemo', hariini: 'Hari Ini', belum: 'Belum Kemo',
+  tertunda: 'Tertunda', otomatis: 'Tertunda Otomatis', arsip: 'Tertunda Arsip', dihentikan: 'Dihentikan'
+};
+
+function hariIniDate() { return dateOnly(new Date()); }
+function tambahHari(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+function selisihHari(a, b) { return Math.round((dateOnly(a).getTime() - dateOnly(b).getTime()) / 86400000); } // a - b
+
+function kodeStatusJadwal(s) {
+  var st = s.status || 'terjadwal';
+  if (st === 'selesai') return 'selesai';
+  if (st === 'dibatalkan') return 'dihentikan';
+  if (st === 'tertunda') return (s.ditandaiOleh === 'migrasi') ? 'arsip' : 'tertunda';
+  var sel = selisihHari(s.dateObj, hariIniDate());
+  if (sel < 0) return 'otomatis';
+  if (sel === 0) return 'hariini';
+  return 'belum';
+}
+function labelStatusJadwal(s) { return LABEL_STATUS_JADWAL[kodeStatusJadwal(s)]; }
+function tertundaAktif(kode) { return kode === 'tertunda' || kode === 'otomatis'; }
+
+// ---- penanda di kolom keterangan (catatan) ----
+function pisahSegmenKet(ket) {
+  return (ket || '').split(';').map(function (x) { return x.trim(); }).filter(function (x) { return x !== ''; });
+}
+// Buang semua penanda tertunda dari keterangan. Format baru ("Tertunda sejak ...")
+// dibuang utuh; catatan lama yang hanya memuat kata "tertunda" dibersihkan kata itu saja.
+function bersihkanTandaTertunda(ket) {
+  return pisahSegmenKet(ket).map(function (seg) {
+    if (/^tertunda sejak/i.test(seg)) return '';
+    return seg.replace(/tertunda\s*:?\s*/gi, '').trim();
+  }).filter(function (x) { return x !== ''; }).join('; ');
+}
+// Buang segmen "Dihentikan sejak ..." (dipakai saat jadwal diaktifkan kembali)
+function bersihkanTandaDihentikan(ket) {
+  return pisahSegmenKet(ket).filter(function (seg) { return !/^dihentikan sejak/i.test(seg); }).join('; ');
+}
+function rapikanAlasan(alasan) { return (alasan || '').replace(/[;()]/g, ' ').replace(/\s+/g, ' ').trim(); }
+function buatTandaTertunda(alasan) {
+  var a = rapikanAlasan(alasan);
+  return 'Tertunda sejak ' + formatDDMMYYYY(hariIniDate()) + (a ? ' (alasan: ' + a + ')' : '');
+}
+function buatTandaDihentikan(alasan, ikut) {
+  var a = rapikanAlasan(alasan);
+  var ekstra = [];
+  if (a) ekstra.push('alasan: ' + a);
+  if (ikut) ekstra.push('ikut dihentikan');
+  return 'Dihentikan sejak ' + formatDDMMYYYY(hariIniDate()) + (ekstra.length ? ' (' + ekstra.join(', ') + ')' : '');
+}
+// Tanda baru diletakkan paling depan, catatan lain tetap dipertahankan
+function gabungKet(tandaBaru, ketLama) {
+  var arr = pisahSegmenKet(ketLama);
+  if (tandaBaru) arr.unshift(tandaBaru);
+  return arr.join('; ');
+}
+function tanggalTandaTertunda(ket) {
+  var m = /tertunda sejak (\d{2})\/(\d{2})\/(\d{4})/i.exec(ket || '');
+  return m ? new Date(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)) : null;
+}
+function alasanDariKet(ket) {
+  var m = /alasan:\s*([^),]*)/i.exec(ket || '');
+  return m ? m[1].trim() : '';
+}
+// Umur tunda (hari): dari tanggal penandaan bila ada; kalau tidak ada
+// (data lama / otomatis) dihitung dari tanggal jadwal asal.
+function umurTundaHari(s) {
+  var t = tanggalTandaTertunda(s.keterangan);
+  var awal = t || dateOnly(s.dateObj);
+  return Math.max(0, selisihHari(hariIniDate(), awal));
+}
+function umurTundaTeks(s) {
+  var u = umurTundaHari(s);
+  return u === 0 ? 'baru ditandai hari ini' : ('tertunda ' + u + ' hari');
+}
+
+function userEmailSaatIni() {
+  var el = document.getElementById('headerUserEmail');
+  return (el && el.textContent) ? el.textContent : '';
+}
+// Catatan aktivitas (best-effort: kalau tabel/kolom berbeda, diabaikan begitu saja)
+function catatLogJadwal(aksi, detail) {
+  try {
+    sb.from('activity_log').insert({ user_email: userEmailSaatIni(), aksi: aksi, detail: detail }).then(function () {}, function () {});
+  } catch (e) { /* abaikan */ }
+}
+function updateJadwal(id, fields) {
+  return sb.from('schedules').update(fields).eq('id', id).then(function (res) {
+    if (res.error) throw res.error;
+    return res;
+  });
+}
+function cariJadwalCache(id) {
+  if (!allSchedulesCache) return null;
+  for (var i = 0; i < allSchedulesCache.length; i++) if (allSchedulesCache[i].id === id) return allSchedulesCache[i];
+  return null;
+}
+
+// ---------------------------------------------------------------------
+// PROYEKSI PERENCANAAN
+// Mengubah daftar jadwal menjadi daftar "kebutuhan" yang siap dihitung:
+//  - terjadwal/selesai          -> pada tanggalnya, tentatif=false ("pasti")
+//  - tertunda aktif (manual/otomatis, BUKAN arsip) -> dihitung pada hari ini
+//    + PROYEKSI_TUNDA_HARI, tentatif=true. Tanggal ini bergeser maju tiap hari
+//    sampai pasien dijadwalkan ulang atau dihentikan.
+//  - jadwal berikutnya pasien yang sama ikut digeser (di hitungan saja)
+//    sebesar selisih yang sama -> tentatif=true. Tanggal aslinya tidak dihitung
+//    lagi supaya tidak dobel. DATA DI DATABASE TIDAK DIUBAH.
+//  - arsip dan dihentikan tidak ikut perencanaan.
+// ---------------------------------------------------------------------
+function bangunProyeksi(list) {
+  var hariIni = hariIniDate();
+  var tanggalPlanTunda = tambahHari(hariIni, PROYEKSI_TUNDA_HARI);
+  var tundaPerPasien = {};
+  list.forEach(function (s) {
+    if (tertundaAktif(kodeStatusJadwal(s))) {
+      if (!tundaPerPasien[s.patient_id]) tundaPerPasien[s.patient_id] = [];
+      tundaPerPasien[s.patient_id].push(s);
+    }
+  });
+
+  var hasil = [];
+  list.forEach(function (s) {
+    var kode = kodeStatusJadwal(s);
+    if (kode === 'dihentikan' || kode === 'arsip') return;
+    var asal = dateOnly(s.dateObj);
+    var item = {
+      id: s.id, patient_id: s.patient_id, nama: s.nama, siklus: s.siklus, items: s.items,
+      asal: asal, tanggalPlan: asal, tentatif: false, jenis: 'pasti', kode: kode, selesai: (kode === 'selesai')
+    };
+    if (tertundaAktif(kode)) {
+      item.tanggalPlan = tanggalPlanTunda;
+      item.tentatif = true;
+      item.jenis = 'tertunda';
+    } else if (kode !== 'selesai') {
+      var terdekat = null;
+      (tundaPerPasien[s.patient_id] || []).forEach(function (t) {
+        var ta = dateOnly(t.dateObj);
+        if (ta.getTime() < asal.getTime() && (!terdekat || ta.getTime() > dateOnly(terdekat.dateObj).getTime())) terdekat = t;
+      });
+      if (terdekat) {
+        var delta = selisihHari(tanggalPlanTunda, terdekat.dateObj);
+        if (delta > 0) {
+          item.tanggalPlan = tambahHari(asal, delta);
+          item.tentatif = true;
+          item.jenis = 'digeser';
+        }
+      }
+    }
+    hasil.push(item);
+  });
+  return hasil;
+}
+
+// ---------------------------------------------------------------------
+// PENANDA: banner "belum ditandai" (di atas semua tab) dan lencana di
+// atas kalender. Elemen dibuat lewat JS supaya index.html tidak berubah.
+// ---------------------------------------------------------------------
+function perbaruiPenandaTertunda(list) {
+  var jumlahOtomatis = 0, jumlahAktif = 0;
+  list.forEach(function (s) {
+    var k = kodeStatusJadwal(s);
+    if (k === 'otomatis') jumlahOtomatis++;
+    if (tertundaAktif(k)) jumlahAktif++;
+  });
+
+  var inner = document.querySelector('.main-content-inner');
+  if (inner) {
+    var banner = document.getElementById('bannerBelumDitandai');
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'bannerBelumDitandai';
+      banner.style.display = 'none';
+      inner.insertBefore(banner, inner.firstChild);
+    }
+    if (jumlahOtomatis > 0) {
+      banner.style.cssText = 'display:block; margin-bottom:12px; padding:10px 12px; border-radius:10px; border-left:4px solid var(--danger); background:var(--surface-2); font-size:13px; cursor:pointer;';
+      banner.innerHTML = '<i class="ti ti-alert-triangle" aria-hidden="true" style="color:var(--danger); vertical-align:-2px;"></i> ' +
+        jumlahOtomatis + ' pasien dari hari sebelumnya belum ditandai &mdash; otomatis tertunda. <u>Tinjau di tab Tertunda</u>';
+      banner.onclick = function () { if (typeof switchTab === 'function') switchTab('tertunda'); };
+    } else {
+      banner.style.display = 'none';
+    }
+  }
+
+  var nav = document.querySelector('#tabKalender .kal-nav');
+  if (nav && nav.parentNode) {
+    var lencana = document.getElementById('kalLencanaTertunda');
+    if (!lencana) {
+      lencana = document.createElement('div');
+      lencana.id = 'kalLencanaTertunda';
+      lencana.style.display = 'none';
+      nav.parentNode.insertBefore(lencana, nav);
+    }
+    if (jumlahAktif > 0) {
+      lencana.style.cssText = 'display:inline-block; margin-bottom:10px; padding:4px 12px; border-radius:12px; border:1px solid var(--danger); color:var(--danger); font-size:12px; font-weight:600; cursor:pointer;';
+      lencana.innerHTML = '<i class="ti ti-clock-pause" aria-hidden="true"></i> ' + jumlahAktif + ' pasien tertunda belum ada tanggal';
+      lencana.onclick = function () { if (typeof switchTab === 'function') switchTab('tertunda'); };
+    } else {
+      lencana.style.display = 'none';
+    }
+  }
+}
+
+// =====================================================================
 // DATA LOADING (FARMASI) — satu query besar, dipakai ulang oleh semua tab
 // =====================================================================
 function loadAllSchedules(forceReload) {
   if (allSchedulesCache && !forceReload) return Promise.resolve(allSchedulesCache);
 
   return sb.from('schedules')
-    .select('id, patient_id, tanggal, siklus, keterangan, patients(nama), schedule_items(id, obat, jumlah)')
+    .select('id, patient_id, tanggal, siklus, keterangan, status, ditandai_oleh, tanggal_ditandai, patients(nama), schedule_items(id, obat, jumlah)')
     .then(function (res) {
-      if (res.error) throw res.error;
+      if (res.error) {
+        if (/status|ditandai/i.test(res.error.message || '')) {
+          throw new Error('Kolom status jadwal belum ada di database. Jalankan migrasi_status_jadwal.sql di Supabase (SQL Editor) lebih dulu.');
+        }
+        throw res.error;
+      }
       var list = (res.data || []).map(function (row) {
         var parts = row.tanggal.split('-'); // yyyy-mm-dd dari Postgres
         var d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
@@ -91,10 +326,14 @@ function loadAllSchedules(forceReload) {
           tanggal: formatDDMMYYYY(d),
           siklus: row.siklus || '',
           keterangan: row.keterangan || '',
+          status: row.status || 'terjadwal',
+          ditandaiOleh: row.ditandai_oleh || '',
+          tanggalDitandai: row.tanggal_ditandai || null,
           items: (row.schedule_items || []).map(function (it) { return { obat: it.obat, jumlah: Number(it.jumlah) || 0 }; })
         };
       });
       allSchedulesCache = list;
+      try { perbaruiPenandaTertunda(list); } catch (e) { /* penanda hanya tampilan */ }
       return list;
     });
 }
@@ -203,6 +442,17 @@ function updateStokHintElement(elId, obatValue) {
 // Simpan beberapa siklus jadwal sekaligus (farmasi) — dipakai bersama
 // oleh tab "Daftarkan Pasien" dan form Tambah Jadwal Baru di "Daftar Pasien"
 // =====================================================================
+// Konfirmasi bila ada siklus bertanggal lampau pada input jadwal baru
+function konfirmasiSiklusLampau(tanggalAwalObj, totalSiklus, interval) {
+  var lampau = 0;
+  for (var c = 0; c < totalSiklus; c++) {
+    var tgl = new Date(tanggalAwalObj.getTime() + c * (interval || 0) * 86400000);
+    if (selisihHari(tgl, hariIniDate()) < 0) lampau++;
+  }
+  if (lampau === 0) return true;
+  return window.confirm(lampau + ' siklus bertanggal sebelum hari ini akan dicatat sebagai SUDAH KEMO (data historis).\n\nLanjutkan?');
+}
+
 function simpanBeberapaSiklusJadwal(patientId, tanggalAwalObj, siklusAwal, siklusAkhir, interval, obatValid) {
   var siklusAwalNum = parseInt(siklusAwal, 10);
   var siklusAkhirNum = parseInt(siklusAkhir, 10);
@@ -213,7 +463,15 @@ function simpanBeberapaSiklusJadwal(patientId, tanggalAwalObj, siklusAwal, siklu
   for (var c = 0; c < totalSiklus; c++) {
     var tglSiklus = new Date(tanggalAwalObj.getTime() + c * (interval || 0) * 86400000);
     var siklusLabel = isNaN(siklusAwalNum) ? siklusAwal : String(siklusAwalNum + c);
-    scheduleInserts.push({ patient_id: patientId, tanggal: toIsoDate(tglSiklus), siklus: siklusLabel });
+    var barisJadwal = { patient_id: patientId, tanggal: toIsoDate(tglSiklus), siklus: siklusLabel };
+    // siklus bertanggal lampau (input data historis) langsung dicatat selesai,
+    // supaya tidak otomatis terbaca "Tertunda Otomatis"
+    if (selisihHari(tglSiklus, hariIniDate()) < 0) {
+      barisJadwal.status = 'selesai';
+      barisJadwal.ditandai_oleh = 'input';
+      barisJadwal.tanggal_ditandai = new Date().toISOString();
+    }
+    scheduleInserts.push(barisJadwal);
   }
 
   return sb.from('schedules').insert(scheduleInserts).select('id').then(function (res) {
@@ -271,7 +529,7 @@ function muatKalender() {
       var hari = s.dateObj.getDate();
       if (!hariData[hari]) hariData[hari] = { entriMap: {} };
       var teks = (s.siklus && s.siklus !== '-') ? (s.nama + ' ' + s.siklus) : s.nama;
-      var isTertunda = s.keterangan.toLowerCase().indexOf('tertunda') !== -1;
+      var isTertunda = tertundaAktif(kodeStatusJadwal(s));
       // kalau nama+siklus yang sama muncul lebih dari sekali, tandai tertunda kalau salah satunya tertunda
       hariData[hari].entriMap[teks] = (hariData[hari].entriMap[teks] || false) || isTertunda;
     });
@@ -320,6 +578,18 @@ function pilihTanggalKalender(tgl) {
   muatDetailTanggal();
 }
 
+function infoStatusTeks(s, kode) {
+  if (tertundaAktif(kode) || kode === 'arsip') {
+    var a = alasanDariKet(s.keterangan);
+    return umurTundaTeks(s) + (a ? ' · alasan: ' + a : '');
+  }
+  if (kode === 'dihentikan') {
+    var a2 = alasanDariKet(s.keterangan);
+    return 'dihentikan' + (a2 ? ' · alasan: ' + a2 : '');
+  }
+  return '';
+}
+
 function muatDetailTanggal() {
   document.getElementById('kalTanggalJump').value = toIsoDate(tanggalAktif);
   document.getElementById('kalDetailLabel').innerText = formatTampilan(tanggalAktif);
@@ -333,6 +603,9 @@ function muatDetailTanggal() {
     var matches = list.filter(function (s) { return dateOnly(s.dateObj).getTime() === target; });
     var totalGroups = {};
     matches.forEach(function (s) {
+      var k = kodeStatusJadwal(s);
+      // pasien tertunda / arsip / dihentikan tidak dihitung sebagai kebutuhan di tanggal ini
+      if (tertundaAktif(k) || k === 'arsip' || k === 'dihentikan') return;
       s.items.forEach(function (it) {
         var key = it.obat.toLowerCase();
         if (!totalGroups[key]) totalGroups[key] = { obat: it.obat, totalJumlah: 0 };
@@ -341,12 +614,36 @@ function muatDetailTanggal() {
     });
     var totalObat = Object.keys(totalGroups).map(function (k) { return totalGroups[k]; }).sort(function (a, b) { return a.obat.localeCompare(b.obat); });
     var pasienList = matches.map(function (s) {
-      return { id: s.id, nama: s.nama, siklus: s.siklus, obatList: s.items, status: hitungStatus(s.dateObj, s.keterangan) };
+      var kode = kodeStatusJadwal(s);
+      return { id: s.id, nama: s.nama, siklus: s.siklus, obatList: s.items, kode: kode, status: LABEL_STATUS_JADWAL[kode], info: infoStatusTeks(s, kode), dateObj: s.dateObj };
     });
     renderJadwalTanggal({ tanggal: formatDDMMYYYY(tanggalAktif), pasienList: pasienList, totalObat: totalObat });
   }).catch(function (err) {
     document.getElementById('loadingKalDetail').innerText = 'Gagal memuat: ' + err.message;
   });
+}
+
+// Tombol aksi sesuai status (dipakai di Kalender detail dan tab Tertunda).
+// handler = nama fungsi global bertanda tangan (index, jenis).
+function renderTombolAksiStatus(kode, tglObj, handler, i) {
+  var gaya = 'flex:1; min-width:110px;';
+  var h = '';
+  var tglLewat = selisihHari(tglObj, hariIniDate()) < 0;
+  if (kode === 'hariini') {
+    h += renderIkonBtn('ti-check', 'Sudah Kemo', 'btn-primary', handler + '(' + i + ',\'selesai\')', gaya);
+    h += renderIkonBtn('ti-clock-pause', 'Tunda', 'btn-danger', handler + '(' + i + ',\'tunda\')', gaya);
+  } else if (kode === 'belum') {
+    h += renderIkonBtn('ti-clock-pause', 'Tunda', 'btn-danger', handler + '(' + i + ',\'tunda\')', gaya);
+  } else if (kode === 'otomatis' || kode === 'tertunda' || kode === 'arsip') {
+    h += renderIkonBtn('ti-check', 'Sudah Kemo', 'btn-primary', handler + '(' + i + ',\'selesai\')', gaya);
+    if (kode !== 'otomatis' && !tglLewat) h += renderIkonBtn('ti-rotate', 'Batalkan Tunda', 'btn-neutral', handler + '(' + i + ',\'batalTunda\')', gaya);
+    h += renderIkonBtn('ti-player-stop', 'Hentikan', 'btn-neutral', handler + '(' + i + ',\'hentikan\')', gaya);
+  } else if (kode === 'selesai') {
+    h += renderIkonBtn('ti-rotate', 'Batalkan Selesai', 'btn-neutral', handler + '(' + i + ',\'batalSelesai\')', gaya);
+  } else if (kode === 'dihentikan') {
+    h += renderIkonBtn('ti-player-play', 'Aktifkan Kembali', 'btn-accent', handler + '(' + i + ',\'aktifkan\')', gaya);
+  }
+  return h;
 }
 
 function renderJadwalTanggal(detail) {
@@ -364,26 +661,24 @@ function renderJadwalTanggal(detail) {
     html += '<div class="card" style="border-left:4px solid ' + warnaBorder + ';">';
     html += '<div class="nama-row">' + renderAvatarInisial(p.nama, p.status) +
       '<div class="nama-info"><div class="nama">' + escapeHtml(p.nama) + '</div>' +
-      '<div class="sub-info">Siklus ' + escapeHtml(p.siklus || '-') + '</div></div>' +
+      '<div class="sub-info">Siklus ' + escapeHtml(p.siklus || '-') + (p.info ? ' &middot; ' + escapeHtml(p.info) : '') + '</div></div>' +
       renderBadge(p.status) + '</div>';
 
     p.obatList.forEach(function (o) {
       html += '<div class="obat-item obat-link-item"><span><i class="ti ti-link" aria-hidden="true"></i> ' + escapeHtml(o.obat) + '</span><span class="obat-jumlah">' + o.jumlah + '</span></div>';
     });
 
-    html += '<div style="display:flex; gap:6px; margin-top:8px; align-items:stretch;">';
-    if (p.status === 'Tertunda') {
-      html += renderIkonBtn('ti-rotate', 'Batalkan', 'btn-neutral', 'toggleTertundaTanggal(' + i + ', false)', 'flex:1;');
-    } else {
-      html += renderIkonBtn('ti-clock-pause', 'Tandai Tertunda', 'btn-danger', 'toggleTertundaTanggal(' + i + ', true)', 'flex:1;');
+    html += '<div style="display:flex; gap:6px; margin-top:8px; align-items:stretch; flex-wrap:wrap;">';
+    html += renderTombolAksiStatus(p.kode, p.dateObj, 'kalAksi', i);
+    if (p.kode !== 'dihentikan') {
+      html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalForm(' + i + ')', 'flex:1; min-width:110px;');
     }
-    html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalForm(' + i + ')', 'flex:1;');
-    html += renderIkonBtnBulat('ti-trash', 'hapusJadwalTanggal(' + i + ')', 'Hapus Jadwal');
+    html += renderIkonBtnBulat('ti-trash', 'hapusJadwalTanggal(' + i + ')', 'Hapus Jadwal (hanya untuk salah input)');
     html += '</div>';
 
     html += '<div id="ubahTanggalForm' + i + '" style="display:none; margin-top:8px; background:var(--surface-2); border-radius:8px; padding:8px;">';
     html += '<label style="font-size:11px; font-weight:600; display:block; margin-bottom:3px;">Tanggal Baru</label>';
-    html += '<input type="date" id="tanggalBaruInput' + i + '" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong); font-size:13px; margin-bottom:8px;">';
+    html += '<input type="date" id="tanggalBaruInput' + i + '"' + (p.kode !== 'selesai' ? ' min="' + toIsoDate(hariIniDate()) + '"' : '') + ' style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong); font-size:13px; margin-bottom:8px;">';
     html += '<label style="display:flex; align-items:center; gap:6px; font-size:11px;">';
     html += '<input type="checkbox" id="geserBerikutnyaCek' + i + '" checked style="width:auto; margin:0;"> Geser juga jadwal berikutnya (selisih hari sama)';
     html += '</label>';
@@ -393,35 +688,164 @@ function renderJadwalTanggal(detail) {
   });
 
   html += '<div class="total-section"><h2>Total Kebutuhan Obat</h2>';
+  html += '<div style="font-size:11px; color:var(--muted); margin-bottom:6px;">Tidak termasuk pasien tertunda / dihentikan.</div>';
   detail.totalObat.forEach(function (t) { html += '<div class="total-item"><span>' + escapeHtml(t.obat) + '</span><span>' + t.totalJumlah + '</span></div>'; });
   html += '</div>';
 
   document.getElementById('kalDetailContainer').innerHTML = html;
 }
 
-function toggleTertundaTanggal(i, jadiTertunda) {
+// ---------------------------------------------------------------------
+// AKSI STATUS JADWAL (dipakai Kalender detail & tab Tertunda)
+// jenis: selesai | tunda | batalTunda | batalSelesai | hentikan | aktifkan
+// ui: { loadingId: id elemen loading, ulang: fungsi muat ulang tampilan }
+// Tidak ada baris yang dihapus; semua perubahan hanya mengubah status/catatan.
+// ---------------------------------------------------------------------
+function jalankanAksiJadwal(jenis, id, ui) {
+  var s = cariJadwalCache(id);
+  if (!s) { alert('Jadwal tidak ditemukan. Muat ulang halaman.'); return; }
+  var kode = kodeStatusJadwal(s);
+  var hariIni = hariIniDate();
+  var email = userEmailSaatIni();
+  var sekarang = new Date().toISOString();
+  var judul = s.nama + ' (Siklus ' + (s.siklus || '-') + ', jadwal ' + s.tanggal + ')';
+  var rencana = null;
+  var logAksi = '';
+  var teksLoading = 'Menyimpan...';
+  var alasan, ikut;
+
+  if (jenis === 'selesai') {
+    if (selisihHari(s.dateObj, hariIni) > 0) { alert('Jadwal ini belum waktunya, belum bisa ditandai Sudah Kemo.'); return; }
+    if (kode === 'selesai') return;
+    if (kode !== 'hariini') {
+      if (!window.confirm('Tandai ' + judul + ' SUDAH KEMO?\n\nStatus tertunda dihapus; tanggal jadwal tetap ' + s.tanggal + '.')) return;
+    }
+    rencana = [{ id: s.id, fields: { status: 'selesai', keterangan: bersihkanTandaTertunda(s.keterangan), ditandai_oleh: email, tanggal_ditandai: sekarang } }];
+    logAksi = 'jadwal_selesai';
+    teksLoading = 'Menandai sudah kemo...';
+
+  } else if (jenis === 'tunda') {
+    if (kode !== 'hariini' && kode !== 'belum') return;
+    alasan = window.prompt('Alasan tertunda (boleh dikosongkan):\n' + judul, '');
+    if (alasan === null) return;
+    rencana = [{ id: s.id, fields: { status: 'tertunda', keterangan: gabungKet(buatTandaTertunda(alasan), bersihkanTandaTertunda(s.keterangan)), ditandai_oleh: email, tanggal_ditandai: sekarang } }];
+    logAksi = 'jadwal_tunda';
+    teksLoading = 'Menandai tertunda...';
+
+  } else if (jenis === 'batalTunda') {
+    if (kode !== 'tertunda' && kode !== 'arsip') return;
+    if (selisihHari(s.dateObj, hariIni) < 0) {
+      alert('Tanggal jadwal asal (' + s.tanggal + ') sudah lewat. Gunakan Ubah untuk memilih tanggal baru, atau Sudah Kemo bila pasien sudah kemo.');
+      return;
+    }
+    rencana = [{ id: s.id, fields: { status: 'terjadwal', keterangan: bersihkanTandaTertunda(s.keterangan), ditandai_oleh: null, tanggal_ditandai: null } }];
+    logAksi = 'jadwal_batal_tunda';
+    teksLoading = 'Membatalkan tanda...';
+
+  } else if (jenis === 'batalSelesai') {
+    if (kode !== 'selesai') return;
+    var peringatan = selisihHari(s.dateObj, hariIni) < 0 ? '\n\nKarena tanggalnya sudah lewat, jadwal ini akan terbaca "Tertunda Otomatis" sampai ditandai lagi.' : '';
+    if (!window.confirm('Batalkan tanda SUDAH KEMO untuk ' + judul + '?' + peringatan)) return;
+    rencana = [{ id: s.id, fields: { status: 'terjadwal', ditandai_oleh: null, tanggal_ditandai: null } }];
+    logAksi = 'jadwal_batal_selesai';
+    teksLoading = 'Membatalkan tanda selesai...';
+
+  } else if (jenis === 'hentikan') {
+    if (kode === 'dihentikan') return;
+    alasan = window.prompt('Hentikan pasien ini? Riwayat tetap tersimpan dan tidak ikut perencanaan.\n' + judul + '\n\nAlasan (boleh dikosongkan):', '');
+    if (alasan === null) return;
+    var berikutnya = allSchedulesCache.filter(function (r) {
+      return r.id !== s.id && r.patient_id === s.patient_id && selisihHari(r.dateObj, s.dateObj) > 0 && (r.status === 'terjadwal' || r.status === 'tertunda');
+    });
+    ikut = berikutnya.length > 0 && window.confirm('Ada ' + berikutnya.length + ' jadwal berikutnya milik ' + s.nama + '.\n\nOK = hentikan juga jadwal berikutnya\nCancel = hanya jadwal ini');
+    rencana = [{ id: s.id, fields: { status: 'dibatalkan', keterangan: gabungKet(buatTandaDihentikan(alasan, false), bersihkanTandaTertunda(s.keterangan)), ditandai_oleh: email, tanggal_ditandai: sekarang } }];
+    if (ikut) berikutnya.forEach(function (r) {
+      rencana.push({ id: r.id, fields: { status: 'dibatalkan', keterangan: gabungKet(buatTandaDihentikan(alasan, true), bersihkanTandaTertunda(r.keterangan)), ditandai_oleh: email, tanggal_ditandai: sekarang } });
+    });
+    logAksi = 'jadwal_dihentikan';
+    teksLoading = 'Menghentikan...';
+
+  } else if (jenis === 'aktifkan') {
+    if (kode !== 'dihentikan') return;
+    var ikutan = allSchedulesCache.filter(function (r) {
+      return r.id !== s.id && r.patient_id === s.patient_id && selisihHari(r.dateObj, s.dateObj) > 0 && r.status === 'dibatalkan' && /ikut dihentikan/i.test(r.keterangan);
+    });
+    var aktifLagiIkut = ikutan.length > 0 && window.confirm('Ada ' + ikutan.length + ' jadwal berikutnya yang ikut dihentikan.\n\nOK = aktifkan juga\nCancel = hanya jadwal ini');
+    var susunKembali = function (r) {
+      var lewat = selisihHari(r.dateObj, hariIni) < 0;
+      var ketDasar = bersihkanTandaDihentikan(r.keterangan);
+      return lewat
+        ? { status: 'tertunda', keterangan: gabungKet(buatTandaTertunda(''), ketDasar), ditandai_oleh: email, tanggal_ditandai: sekarang }
+        : { status: 'terjadwal', keterangan: ketDasar, ditandai_oleh: null, tanggal_ditandai: null };
+    };
+    rencana = [{ id: s.id, fields: susunKembali(s) }];
+    if (aktifLagiIkut) ikutan.forEach(function (r) { rencana.push({ id: r.id, fields: susunKembali(r) }); });
+    logAksi = 'jadwal_diaktifkan';
+    teksLoading = 'Mengaktifkan kembali...';
+  }
+
+  if (!rencana) return;
+  if (ui && ui.loadingId) {
+    setLoading(ui.loadingId, true);
+    document.getElementById(ui.loadingId).innerText = teksLoading;
+  }
+  Promise.all(rencana.map(function (r) { return updateJadwal(r.id, r.fields); })).then(function () {
+    catatLogJadwal(logAksi, judul + (rencana.length > 1 ? ' (+' + (rencana.length - 1) + ' jadwal berikutnya)' : ''));
+    invalidateCacheAndReload();
+    if (ui && ui.ulang) ui.ulang();
+  }).catch(function (err) {
+    if (ui && ui.loadingId) setLoading(ui.loadingId, false);
+    alert('Gagal: ' + err.message);
+  });
+}
+
+function kalAksi(i, jenis) {
   var p = pasienListTerakhirTanggal[i];
   if (!p) return;
-  setLoading('loadingKalDetail', true);
-  document.getElementById('loadingKalDetail').innerText = jadiTertunda ? 'Menandai...' : 'Membatalkan tanda...';
+  jalankanAksiJadwal(jenis, p.id, { loadingId: 'loadingKalDetail', ulang: function () { muatKalender(); muatDetailTanggal(); } });
+}
 
-  loadAllSchedules().then(function (list) {
-    var s = list.find(function (x) { return x.id === p.id; });
-    var ketBaru;
-    var ketLama = s ? s.keterangan : '';
-    if (jadiTertunda) {
-      ketBaru = ketLama.toLowerCase().indexOf('tertunda') !== -1 ? ketLama : (ketLama ? ('Tertunda; ' + ketLama) : 'Tertunda');
-    } else {
-      ketBaru = ketLama.replace(/tertunda\s*;?\s*/gi, '').replace(/;\s*$/, '').trim();
-    }
-    return sb.from('schedules').update({ keterangan: ketBaru }).eq('id', p.id);
-  }).then(function (res) {
-    if (res && res.error) throw res.error;
+// ---------------------------------------------------------------------
+// UBAH TANGGAL (dipakai Kalender detail, Daftar Pasien, dan tab Tertunda)
+// - jadwal Tertunda / Tertunda Otomatis / Arsip yang diberi tanggal baru
+//   otomatis kembali berstatus "terjadwal", tanda tertunda dibuang, dan
+//   ditambah catatan "Dijadwal ulang dari dd/mm/yyyy".
+// - tanggal baru tidak boleh sudah lewat (kecuali jadwal berstatus selesai).
+// - "geser berikutnya": jadwal berikutnya pasien yang sama (yang belum
+//   selesai/dihentikan) ikut bergeser dengan selisih hari yang sama.
+// ---------------------------------------------------------------------
+function terapkanUbahTanggal(id, iso, geser) {
+  var s = cariJadwalCache(id);
+  if (!s) return Promise.reject(new Error('Jadwal tidak ditemukan. Muat ulang halaman.'));
+  var kode = kodeStatusJadwal(s);
+  if (kode === 'dihentikan') return Promise.reject(new Error('Jadwal ini berstatus Dihentikan. Aktifkan kembali dulu sebelum mengubah tanggal.'));
+  var p = iso.split('-');
+  var tglBaru = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+  if (kode !== 'selesai' && selisihHari(tglBaru, hariIniDate()) < 0) {
+    return Promise.reject(new Error('Tanggal baru sudah lewat. Untuk mencatat kemo yang sudah dilakukan, gunakan tombol Sudah Kemo.'));
+  }
+  var delta = selisihHari(tglBaru, s.dateObj);
+  var fields = { tanggal: iso };
+  if (kode === 'tertunda' || kode === 'arsip' || kode === 'otomatis') {
+    fields.status = 'terjadwal';
+    fields.keterangan = gabungKet('Dijadwal ulang dari ' + s.tanggal, bersihkanTandaTertunda(s.keterangan));
+    fields.ditandai_oleh = null;
+    fields.tanggal_ditandai = null;
+  }
+  var updates = [updateJadwal(s.id, fields)];
+  var jumlahGeser = 0;
+  if (geser && delta !== 0) {
+    allSchedulesCache.forEach(function (row) {
+      if (row.id === s.id || row.patient_id !== s.patient_id) return;
+      if (selisihHari(row.dateObj, s.dateObj) <= 0) return;
+      if (row.status !== 'terjadwal' && row.status !== 'tertunda') return;
+      updates.push(updateJadwal(row.id, { tanggal: toIsoDate(tambahHari(row.dateObj, delta)) }));
+      jumlahGeser++;
+    });
+  }
+  return Promise.all(updates).then(function () {
+    catatLogJadwal('jadwal_diubah', s.nama + ' (Siklus ' + (s.siklus || '-') + ') ' + s.tanggal + ' -> ' + formatDDMMYYYY(tglBaru) + (jumlahGeser ? ' (+' + jumlahGeser + ' jadwal berikutnya digeser)' : ''));
     invalidateCacheAndReload();
-    muatDetailTanggal();
-  }).catch(function (err) {
-    setLoading('loadingKalDetail', false);
-    alert('Gagal: ' + err.message);
   });
 }
 
@@ -440,30 +864,8 @@ function simpanUbahTanggal(i) {
   setLoading('loadingKalDetail', true);
   document.getElementById('loadingKalDetail').innerText = 'Menyimpan perubahan tanggal...';
 
-  var tanggalLamaObj = dateOnly(tanggalAktif);
-  var parts = iso.split('-');
-  var tanggalBaruObj = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
-  var deltaDays = Math.round((tanggalBaruObj.getTime() - tanggalLamaObj.getTime()) / 86400000);
-
-  loadAllSchedules().then(function (list) {
-    var updates = [sb.from('schedules').update({ tanggal: iso }).eq('id', p.id)];
-    if (geser && deltaDays !== 0) {
-      var current = list.find(function (x) { return x.id === p.id; });
-      var thisPatientId = current ? current.patient_id : null;
-      list.forEach(function (s) {
-        if (s.id === p.id) return;
-        if (s.patient_id !== thisPatientId) return;
-        if (dateOnly(s.dateObj).getTime() > tanggalLamaObj.getTime()) {
-          var geseredDate = new Date(s.dateObj.getTime() + deltaDays * 86400000);
-          updates.push(sb.from('schedules').update({ tanggal: toIsoDate(geseredDate) }).eq('id', s.id));
-        }
-      });
-    }
-    return Promise.all(updates);
-  }).then(function (results) {
-    var failed = results.find(function (r) { return r.error; });
-    if (failed) throw failed.error;
-    invalidateCacheAndReload();
+  terapkanUbahTanggal(p.id, iso, geser).then(function () {
+    muatKalender();
     muatDetailTanggal();
   }).catch(function (err) {
     setLoading('loadingKalDetail', false);
@@ -474,7 +876,7 @@ function simpanUbahTanggal(i) {
 function hapusJadwalTanggal(i) {
   var p = pasienListTerakhirTanggal[i];
   if (!p) return;
-  var konfirmasi = window.confirm('Yakin mau menghapus jadwal ' + p.nama + ' (Siklus ' + p.siklus + ') pada ' + tanggalTerakhirUntukTertunda + '?\n\nTindakan ini tidak bisa dibatalkan.');
+  var konfirmasi = window.confirm('Yakin mau MENGHAPUS jadwal ' + p.nama + ' (Siklus ' + p.siklus + ') pada ' + tanggalTerakhirUntukTertunda + '?\n\nHapus hanya untuk salah input dan menghilangkan riwayat. Jika pasien tidak melanjutkan kemo, gunakan tombol Hentikan.\n\nTindakan ini tidak bisa dibatalkan.');
   if (!konfirmasi) return;
 
   setLoading('loadingKalDetail', true);
@@ -517,18 +919,32 @@ function muatKebutuhanRentang() {
     var mulai = new Date(isoMulai + 'T00:00:00');
     var akhir = new Date(isoAkhir + 'T00:00:00');
     var groups = {};
-    var pasienSet = {};
+    var pasienPastiSet = {};
+    var pasienProyeksiSet = {};
     var tanggalSet = {};
-    list.forEach(function (s) {
-      var t = dateOnly(s.dateObj).getTime();
+
+    // Kebutuhan dihitung dari proyeksi perencanaan (lihat bangunProyeksi):
+    // jadwal pasti pada tanggalnya; pasien tertunda (tanpa tanggal) pada
+    // hari ini + PROYEKSI_TUNDA_HARI; arsip & dihentikan tidak dihitung.
+    bangunProyeksi(list).forEach(function (it) {
+      var t = it.tanggalPlan.getTime();
       if (t < mulai.getTime() || t > akhir.getTime()) return;
-      pasienSet[s.nama] = true;
-      tanggalSet[s.tanggal] = true;
-      s.items.forEach(function (it) {
-        var key = it.obat.toLowerCase();
-        if (!groups[key]) groups[key] = { obat: it.obat, totalJumlah: 0, pasienSet: {} };
-        groups[key].totalJumlah += it.jumlah;
-        groups[key].pasienSet[s.nama] = true;
+      if (it.tentatif) {
+        pasienProyeksiSet[it.nama] = true;
+      } else {
+        pasienPastiSet[it.nama] = true;
+        tanggalSet[formatDDMMYYYY(it.tanggalPlan)] = true;
+      }
+      it.items.forEach(function (o) {
+        var key = o.obat.toLowerCase();
+        if (!groups[key]) groups[key] = { obat: o.obat, pasti: 0, proyeksi: 0, pasienPasti: {}, pasienProyeksi: {} };
+        if (it.tentatif) {
+          groups[key].proyeksi += o.jumlah;
+          groups[key].pasienProyeksi[it.nama] = true;
+        } else {
+          groups[key].pasti += o.jumlah;
+          groups[key].pasienPasti[it.nama] = true;
+        }
       });
     });
 
@@ -545,25 +961,28 @@ function muatKebutuhanRentang() {
     // Obat yang sudah ada catatan stoknya tapi belum dipakai di jadwal rentang ini
     // tetap dimasukkan, supaya stok yang baru diinput tidak "hilang" dari daftar.
     Object.keys(stokMap).forEach(function (k) {
-      if (!groups[k]) groups[k] = { obat: stokNamaAsli[k], totalJumlah: 0, pasienSet: {} };
+      if (!groups[k]) groups[k] = { obat: stokNamaAsli[k], pasti: 0, proyeksi: 0, pasienPasti: {}, pasienProyeksi: {} };
     });
 
     var items = Object.keys(groups).map(function (k) {
       var g = groups[k];
-      var stokTersedia = stokMap[k] || 0;
       return {
         obat: g.obat,
-        totalJumlah: g.totalJumlah,
-        pasienList: Object.keys(g.pasienSet),
-        stok: stokTersedia,
-        selisih: stokTersedia - g.totalJumlah
+        pasti: g.pasti,
+        proyeksi: g.proyeksi,
+        pasienPasti: Object.keys(g.pasienPasti),
+        pasienProyeksi: Object.keys(g.pasienProyeksi),
+        stok: stokMap[k] || 0
       };
     }).sort(function (a, b) { return a.obat.localeCompare(b.obat); });
 
     renderRentang({
       isoMulai: isoMulai, isoAkhir: isoAkhir,
       tanggalMulai: formatDDMMYYYY(mulai), tanggalAkhir: formatDDMMYYYY(akhir),
-      items: items, totalPasien: Object.keys(pasienSet).length, totalHariAdaJadwal: Object.keys(tanggalSet).length
+      items: items,
+      totalPasien: Object.keys(pasienPastiSet).length,
+      totalPasienProyeksi: Object.keys(pasienProyeksiSet).length,
+      totalHariAdaJadwal: Object.keys(tanggalSet).length
     });
   }).catch(function (err) {
     setLoading('loadingRentang', false);
@@ -571,30 +990,57 @@ function muatKebutuhanRentang() {
   });
 }
 
+// Kebutuhan sebuah obat memperhitungkan saklar "Sertakan proyeksi tertunda"
+function hitungKebutuhanItem(item) {
+  var butuh = item.pasti + (sertakanProyeksiTunda ? item.proyeksi : 0);
+  return { butuh: butuh, selisih: item.stok - butuh };
+}
+
+function ubahSaklarProyeksiTunda(nilai) {
+  sertakanProyeksiTunda = !!nilai;
+  if (lastRentangDetail) renderRentang(lastRentangDetail);
+}
+
 function renderRentang(detail) {
   lastRentangDetail = detail; // simpan supaya tombol Export Excel bisa memakainya
   if (!detail.items || detail.items.length === 0) {
     document.getElementById('ringkasanRentang').innerHTML = 'Tidak ada jadwal kemoterapi dari ' + detail.tanggalMulai + ' sampai ' + detail.tanggalAkhir + '.';
+    document.getElementById('contentRentang').innerHTML = '';
     return;
   }
-  document.getElementById('ringkasanRentang').innerHTML = detail.tanggalMulai + ' &ndash; ' + detail.tanggalAkhir + ': ' + detail.totalPasien + ' pasien, ' + detail.totalHariAdaJadwal + ' hari ada jadwal';
+  var ringkas = detail.tanggalMulai + ' &ndash; ' + detail.tanggalAkhir + ': ' + detail.totalPasien + ' pasien, ' + detail.totalHariAdaJadwal + ' hari ada jadwal';
+  if (detail.totalPasienProyeksi > 0) ringkas += ' &middot; + ' + detail.totalPasienProyeksi + ' pasien tertunda (proyeksi)';
+  document.getElementById('ringkasanRentang').innerHTML = ringkas;
 
-  var html = '<div class="total-section"><h2>Kebutuhan Obat vs Stok</h2>';
+  var html = '<label style="display:flex; align-items:center; gap:6px; font-size:12px; margin-bottom:10px;">' +
+    '<input type="checkbox" id="cekProyeksiTunda"' + (sertakanProyeksiTunda ? ' checked' : '') + ' onchange="ubahSaklarProyeksiTunda(this.checked)" style="width:auto; margin:0;"> ' +
+    'Sertakan proyeksi pasien tertunda (dihitung pada hari ini + ' + PROYEKSI_TUNDA_HARI + ' hari, bergeser maju tiap hari sampai dijadwalkan)</label>';
+
+  html += '<div class="total-section"><h2>Kebutuhan Obat vs Stok</h2>';
   detail.items.forEach(function (item) {
-    var kurang = item.selisih < 0;
+    var h = hitungKebutuhanItem(item);
+    var kurang = h.selisih < 0;
     var warna = kurang ? 'var(--danger)' : 'var(--success)';
     html += '<div style="padding:8px 0; border-top:1px solid var(--border);">' +
       '<div class="total-item" style="padding:0 0 6px;"><span>' + escapeHtml(item.obat) + '</span>' +
       '<span style="color:' + warna + '; font-weight:700;">' +
-      (kurang ? ('Kurang ' + Math.abs(item.selisih) + ' (pesan)') : ('Sisa +' + item.selisih)) +
+      (kurang ? ('Kurang ' + Math.abs(h.selisih) + ' (pesan)') : ('Sisa +' + h.selisih)) +
       '</span></div>' +
-      renderProgressBarStok(item.stok, item.totalJumlah) +
-      '</div>';
+      renderProgressBarStok(item.stok, h.butuh);
+    if (item.proyeksi > 0) {
+      html += '<div style="font-size:11px; color:var(--muted); margin-top:3px;">Pasti ' + item.pasti + ' + Proyeksi tertunda ' + item.proyeksi +
+        (sertakanProyeksiTunda ? '' : ' (tidak disertakan)') + '</div>';
+    }
+    html += '</div>';
   });
   html += '</div><div style="margin-top:16px;">';
   detail.items.forEach(function (item) {
     html += '<div class="card"><div class="nama" style="font-size:14px;">' + escapeHtml(item.obat) + '</div>' +
-      '<div style="font-size:12px; color:var(--muted);">Dipakai oleh: ' + escapeHtml(item.pasienList.join(', ')) + '</div></div>';
+      '<div style="font-size:12px; color:var(--muted);">Dipakai oleh: ' + escapeHtml(item.pasienPasti.length ? item.pasienPasti.join(', ') : '-') + '</div>';
+    if (item.pasienProyeksi.length > 0) {
+      html += '<div style="font-size:12px; color:var(--muted);">Proyeksi tertunda: ' + escapeHtml(item.pasienProyeksi.join(', ')) + '</div>';
+    }
+    html += '</div>';
   });
   html += '</div>';
   document.getElementById('contentRentang').innerHTML = html;
@@ -620,23 +1066,27 @@ function exportKebutuhanRentangExcel() {
   }
 
   var detail = lastRentangDetail;
-  var perluDipesan = detail.items.filter(function (item) { return item.selisih < 0; });
+  var perluDipesan = detail.items.filter(function (item) { return hitungKebutuhanItem(item).selisih < 0; });
 
   if (perluDipesan.length === 0) {
     alert('Tidak ada obat yang perlu dipesan untuk periode ' + detail.tanggalMulai + ' s/d ' + detail.tanggalAkhir + ' (semua stok mencukupi).');
     return;
   }
 
-  var header = ['Nama Obat', 'Stok Saat Ini', 'Kebutuhan', 'Jumlah Harus Dipesan'];
+  var header = ['Nama Obat', 'Stok Saat Ini', 'Kebutuhan Pasti', 'Proyeksi Tertunda', 'Total Kebutuhan', 'Jumlah Harus Dipesan'];
   var rows = perluDipesan
-    .sort(function (a, b) { return (a.stok - a.totalJumlah) - (b.stok - b.totalJumlah); }) // paling kurang di atas
+    .sort(function (a, b) { return hitungKebutuhanItem(a).selisih - hitungKebutuhanItem(b).selisih; }) // paling kurang di atas
     .map(function (item) {
-      return [item.obat, item.stok, item.totalJumlah, Math.abs(item.selisih)];
+      var h = hitungKebutuhanItem(item);
+      return [item.obat, item.stok, item.pasti, sertakanProyeksiTunda ? item.proyeksi : 0, h.butuh, Math.abs(h.selisih)];
     });
 
   var aoa = [
     ['Daftar Obat Perlu Dipesan'],
     ['Periode: ' + detail.tanggalMulai + ' s/d ' + detail.tanggalAkhir],
+    [sertakanProyeksiTunda
+      ? ('Termasuk proyeksi pasien tertunda (hari ini + ' + PROYEKSI_TUNDA_HARI + ' hari)')
+      : 'Tidak termasuk proyeksi pasien tertunda'],
     [],
     header
   ].concat(rows);
@@ -645,7 +1095,9 @@ function exportKebutuhanRentangExcel() {
   ws['!cols'] = [
     { wch: 28 }, // Nama Obat
     { wch: 14 }, // Stok Saat Ini
-    { wch: 14 }, // Kebutuhan
+    { wch: 16 }, // Kebutuhan Pasti
+    { wch: 18 }, // Proyeksi Tertunda
+    { wch: 16 }, // Total Kebutuhan
     { wch: 20 }  // Jumlah Harus Dipesan
   ];
 
@@ -957,7 +1409,7 @@ function muatRiwayatPasienDetail(nama) {
     mine.sort(function (a, b) { return a.dateObj.getTime() - b.dateObj.getTime(); });
 
     pasienListTerakhirRiwayat = mine.map(function (s) {
-      return { id: s.id, patient_id: s.patient_id, tanggal: s.tanggal, dateObj: s.dateObj, siklus: s.siklus, items: s.items, status: hitungStatus(s.dateObj, s.keterangan) };
+      return { id: s.id, patient_id: s.patient_id, tanggal: s.tanggal, dateObj: s.dateObj, siklus: s.siklus, items: s.items, status: labelStatusJadwal(s), kode: kodeStatusJadwal(s) };
     });
 
     renderRiwayat(nama, pasienListTerakhirRiwayat);
@@ -1021,28 +1473,7 @@ function simpanUbahTanggalRiwayat(i) {
   setLoading('loadingRiwayat', true);
   document.getElementById('loadingRiwayat').innerText = 'Menyimpan perubahan tanggal...';
 
-  var tanggalLamaObj = dateOnly(p.dateObj);
-  var parts = iso.split('-');
-  var tanggalBaruObj = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
-  var deltaDays = Math.round((tanggalBaruObj.getTime() - tanggalLamaObj.getTime()) / 86400000);
-
-  loadAllSchedules().then(function (list) {
-    var updates = [sb.from('schedules').update({ tanggal: iso }).eq('id', p.id)];
-    if (geser && deltaDays !== 0) {
-      list.forEach(function (s) {
-        if (s.id === p.id) return;
-        if (s.patient_id !== p.patient_id) return;
-        if (dateOnly(s.dateObj).getTime() > tanggalLamaObj.getTime()) {
-          var geseredDate = new Date(s.dateObj.getTime() + deltaDays * 86400000);
-          updates.push(sb.from('schedules').update({ tanggal: toIsoDate(geseredDate) }).eq('id', s.id));
-        }
-      });
-    }
-    return Promise.all(updates);
-  }).then(function (results) {
-    var failed = results.find(function (r) { return r.error; });
-    if (failed) throw failed.error;
-    invalidateCacheAndReload();
+  terapkanUbahTanggal(p.id, iso, geser).then(function () {
     muatRiwayatPasienDetail(riwayatPasienAktif);
   }).catch(function (err) {
     setLoading('loadingRiwayat', false);
@@ -1053,7 +1484,7 @@ function simpanUbahTanggalRiwayat(i) {
 function hapusJadwalRiwayat(i) {
   var p = pasienListTerakhirRiwayat[i];
   if (!p) return;
-  var konfirmasi = window.confirm('Yakin mau menghapus jadwal (Siklus ' + p.siklus + ') pada ' + p.tanggal + '?\n\nTindakan ini tidak bisa dibatalkan.');
+  var konfirmasi = window.confirm('Yakin mau MENGHAPUS jadwal (Siklus ' + p.siklus + ') pada ' + p.tanggal + '?\n\nHapus hanya untuk salah input dan menghilangkan riwayat. Jika pasien tidak melanjutkan kemo, gunakan Hentikan di tab Tertunda.\n\nTindakan ini tidak bisa dibatalkan.');
   if (!konfirmasi) return;
 
   setLoading('loadingRiwayat', true);
@@ -1147,6 +1578,8 @@ function submitTambahJadwalRiwayat() {
     return;
   }
 
+  if (!konfirmasiSiklusLampau(new Date(isoTanggal + 'T00:00:00'), totalSiklusCek, interval)) return;
+
   document.getElementById('riwayatTambahSubmitBtn').disabled = true;
   statusEl.textContent = 'Menyimpan...';
 
@@ -1182,93 +1615,123 @@ function muatPasienTertunda() {
   loadAllSchedules().then(function (list) {
     tertundaDimuat = true;
     setLoading('loadingTertunda', false);
-    var tertunda = list.filter(function (s) { return s.keterangan.toLowerCase().indexOf('tertunda') !== -1; });
-    tertunda.sort(function (a, b) { return a.dateObj.getTime() - b.dateObj.getTime(); });
+    var aktif = [], arsip = [], henti = [];
+    list.forEach(function (s) {
+      var kode = kodeStatusJadwal(s);
+      var o = {
+        id: s.id, patient_id: s.patient_id, nama: s.nama, tanggalAsal: s.tanggal, dateObj: s.dateObj, siklus: s.siklus,
+        obatList: s.items, kode: kode, info: infoStatusTeks(s, kode), umur: umurTundaHari(s)
+      };
+      if (tertundaAktif(kode)) aktif.push(o);
+      else if (kode === 'arsip') arsip.push(o);
+      else if (kode === 'dihentikan') henti.push(o);
+    });
+    // paling lama tertunda di atas
+    aktif.sort(function (a, b) { return (b.umur - a.umur) || (a.dateObj.getTime() - b.dateObj.getTime()); });
+    arsip.sort(function (a, b) { return b.dateObj.getTime() - a.dateObj.getTime(); });
+    henti.sort(function (a, b) { return b.dateObj.getTime() - a.dateObj.getTime(); });
 
     var totalGroups = {};
-    tertunda.forEach(function (s) {
-      s.items.forEach(function (it) {
+    aktif.forEach(function (p) {
+      p.obatList.forEach(function (it) {
         var key = it.obat.toLowerCase();
         if (!totalGroups[key]) totalGroups[key] = { obat: it.obat, totalJumlah: 0 };
         totalGroups[key].totalJumlah += it.jumlah;
       });
     });
     var totalObat = Object.keys(totalGroups).map(function (k) { return totalGroups[k]; }).sort(function (a, b) { return a.obat.localeCompare(b.obat); });
-    var pasienList = tertunda.map(function (s) {
-      return { id: s.id, patient_id: s.patient_id, nama: s.nama, tanggalAsal: s.tanggal, dateObj: s.dateObj, siklus: s.siklus, obatList: s.items };
-    });
 
-    renderTertunda({ pasienList: pasienList, totalObat: totalObat });
+    renderTertunda({ aktif: aktif, arsip: arsip, henti: henti, totalObat: totalObat });
   }).catch(function (err) {
     setLoading('loadingTertunda', false);
     document.getElementById('ringkasanTertunda').innerText = 'Gagal memuat: ' + err.message;
   });
 }
 
-function renderTertunda(detail) {
-  pasienListTerakhirTertunda = detail.pasienList;
+function kartuTertunda(p, i) {
+  var label = LABEL_STATUS_JADWAL[p.kode];
+  var html = '<div class="card" style="border-left:4px solid ' + warnaStatus(label) + ';">';
+  html += '<div class="nama-row">' + renderAvatarInisial(p.nama, label) +
+    '<div class="nama-info"><div class="nama">' + escapeHtml(p.nama) + '</div>' +
+    '<div class="sub-info">Siklus ' + escapeHtml(p.siklus || '-') + ' &middot; Jadwal asal ' + p.tanggalAsal +
+    (p.info ? ' &middot; ' + escapeHtml(p.info) : '') + '</div></div>' +
+    renderBadge(label) + '</div>';
 
-  if (!detail.pasienList || detail.pasienList.length === 0) {
-    document.getElementById('ringkasanTertunda').innerHTML = 'Tidak ada pasien yang berstatus Tertunda saat ini. <i class="ti ti-circle-check" aria-hidden="true" style="color:var(--success); vertical-align:-2px;"></i>';
-    return;
+  p.obatList.forEach(function (o) {
+    html += '<div class="obat-item obat-link-item"><span><i class="ti ti-link" aria-hidden="true"></i> ' + escapeHtml(o.obat) + '</span><span class="obat-jumlah">' + o.jumlah + '</span></div>';
+  });
+
+  html += '<div style="display:flex; gap:6px; margin-top:8px; align-items:stretch; flex-wrap:wrap;">';
+  html += renderTombolAksiStatus(p.kode, p.dateObj, 'tundaAksi', i);
+  if (p.kode !== 'dihentikan') {
+    html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalTertunda(' + i + ')', 'flex:1; min-width:110px;');
   }
-  document.getElementById('ringkasanTertunda').innerHTML = detail.pasienList.length + ' pasien berstatus Tertunda';
-  var html = '';
-  detail.pasienList.forEach(function (p, i) {
-    var warnaBorder = warnaStatus('Tertunda');
-    html += '<div class="card" style="border-left:4px solid ' + warnaBorder + ';">';
-    html += '<div class="nama-row">' + renderAvatarInisial(p.nama, 'Tertunda') +
-      '<div class="nama-info"><div class="nama">' + escapeHtml(p.nama) + '</div>' +
-      '<div class="sub-info">Siklus ' + escapeHtml(p.siklus) + ' &middot; Jadwal asal ' + p.tanggalAsal + '</div></div>' +
-      renderBadge('Tertunda') + '</div>';
+  html += renderIkonBtnBulat('ti-trash', 'hapusJadwalTertunda(' + i + ')', 'Hapus Jadwal (hanya untuk salah input)');
+  html += '</div>';
 
-    p.obatList.forEach(function (o) { html += '<div class="obat-item obat-link-item"><span><i class="ti ti-link" aria-hidden="true"></i> ' + escapeHtml(o.obat) + '</span><span class="obat-jumlah">' + o.jumlah + '</span></div>'; });
-
-    html += '<div style="display:flex; gap:6px; margin-top:8px; align-items:stretch;">';
-    html += renderIkonBtn('ti-rotate', 'Batalkan Tunda', 'btn-neutral', 'batalkanTundaTertunda(' + i + ')', 'flex:1;');
-    html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalTertunda(' + i + ')', 'flex:1;');
-    html += renderIkonBtnBulat('ti-trash', 'hapusJadwalTertunda(' + i + ')', 'Hapus Jadwal');
-    html += '</div>';
-
+  if (p.kode !== 'dihentikan') {
     html += '<div id="ubahTanggalTertunda' + i + '" style="display:none; margin-top:8px; background:var(--surface-2); border-radius:8px; padding:8px;">';
     html += '<label style="font-size:11px; font-weight:600; display:block; margin-bottom:3px;">Tanggal Baru</label>';
-    html += '<input type="date" id="tanggalBaruTertunda' + i + '" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong); font-size:13px; margin-bottom:8px;">';
-    html += '<label style="display:flex; align-items:center; gap:6px; font-size:11px; margin-bottom:6px;">';
-    html += '<input type="checkbox" id="hapusTundaSetelahUbah' + i + '" checked style="width:auto; margin:0;"> Hapus tanda tertunda setelah dijadwal ulang';
-    html += '</label>';
+    html += '<input type="date" id="tanggalBaruTertunda' + i + '" min="' + toIsoDate(hariIniDate()) + '" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong); font-size:13px; margin-bottom:6px;">';
+    html += '<div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">';
+    [3, 7, 14].forEach(function (n) {
+      html += '<button type="button" class="btn-neutral" onclick="isiTanggalCepatTertunda(' + i + ',' + n + ')" style="flex:1; min-width:70px; padding:6px;">+' + n + ' hari</button>';
+    });
+    html += '<button type="button" class="btn-neutral" onclick="isiTanggalCepatTertunda(' + i + ',\'senin\')" style="flex:1; min-width:90px; padding:6px;">Senin depan</button>';
+    html += '</div>';
     html += '<label style="display:flex; align-items:center; gap:6px; font-size:11px;">';
     html += '<input type="checkbox" id="geserBerikutnyaTertunda' + i + '" checked style="width:auto; margin:0;"> Geser juga jadwal berikutnya (selisih hari sama, jadwal sebelumnya tidak berubah)';
     html += '</label>';
     html += '<button type="button" onclick="simpanUbahTanggalTertunda(' + i + ')" class="btn-primary" style="margin-top:8px;">Simpan Tanggal Baru</button>';
     html += '</div>';
-
-    html += '</div>';
-  });
-  html += '<div class="total-section"><h2>Total Kebutuhan Obat (Jika Semua Dijadwalkan Ulang)</h2>';
-  detail.totalObat.forEach(function (t) { html += '<div class="total-item"><span>' + escapeHtml(t.obat) + '</span><span>' + t.totalJumlah + '</span></div>'; });
+  }
   html += '</div>';
+  return html;
+}
+
+function renderTertunda(detail) {
+  var semua = detail.aktif.concat(detail.arsip, detail.henti);
+  pasienListTerakhirTertunda = semua;
+
+  var ringkas;
+  if (detail.aktif.length === 0) {
+    ringkas = 'Tidak ada pasien tertunda saat ini. <i class="ti ti-circle-check" aria-hidden="true" style="color:var(--success); vertical-align:-2px;"></i>';
+  } else {
+    ringkas = detail.aktif.length + ' pasien tertunda, belum ada tanggal &middot; diproyeksikan ke perencanaan pada hari ini + ' + PROYEKSI_TUNDA_HARI + ' hari';
+  }
+  if (detail.arsip.length > 0) ringkas += ' &middot; ' + detail.arsip.length + ' arsip belum ditinjau';
+  document.getElementById('ringkasanTertunda').innerHTML = ringkas;
+
+  var html = '';
+  detail.aktif.forEach(function (p, idx) { html += kartuTertunda(p, idx); });
+
+  if (detail.aktif.length > 0) {
+    html += '<div class="total-section"><h2>Total Kebutuhan Obat (Jika Semua Dijadwalkan Ulang)</h2>';
+    detail.totalObat.forEach(function (t) { html += '<div class="total-item"><span>' + escapeHtml(t.obat) + '</span><span>' + t.totalJumlah + '</span></div>'; });
+    html += '</div>';
+  }
+
+  var offset = detail.aktif.length;
+  if (detail.arsip.length > 0) {
+    html += '<details style="margin-top:16px;"><summary style="cursor:pointer; font-weight:600; font-size:13px;">Tertunda sebelum go-live (arsip) &mdash; ' + detail.arsip.length +
+      ' &middot; tidak ikut perencanaan</summary><div style="margin-top:10px;">';
+    detail.arsip.forEach(function (p, idx) { html += kartuTertunda(p, offset + idx); });
+    html += '</div></details>';
+  }
+  offset += detail.arsip.length;
+  if (detail.henti.length > 0) {
+    html += '<details style="margin-top:16px;"><summary style="cursor:pointer; font-weight:600; font-size:13px;">Dihentikan &mdash; ' + detail.henti.length +
+      ' &middot; riwayat tetap tersimpan</summary><div style="margin-top:10px;">';
+    detail.henti.forEach(function (p, idx) { html += kartuTertunda(p, offset + idx); });
+    html += '</div></details>';
+  }
   document.getElementById('contentTertunda').innerHTML = html;
 }
 
-function batalkanTundaTertunda(i) {
+function tundaAksi(i, jenis) {
   var p = pasienListTerakhirTertunda[i];
   if (!p) return;
-  setLoading('loadingTertunda', true);
-  document.getElementById('loadingTertunda').innerText = 'Membatalkan tanda...';
-
-  loadAllSchedules().then(function (list) {
-    var s = list.find(function (x) { return x.id === p.id; });
-    var ketLama = s ? s.keterangan : '';
-    var ketBaru = ketLama.replace(/tertunda\s*;?\s*/gi, '').replace(/;\s*$/, '').trim();
-    return sb.from('schedules').update({ keterangan: ketBaru }).eq('id', p.id);
-  }).then(function (res) {
-    if (res && res.error) throw res.error;
-    invalidateCacheAndReload();
-    muatPasienTertunda();
-  }).catch(function (err) {
-    setLoading('loadingTertunda', false);
-    alert('Gagal: ' + err.message);
-  });
+  jalankanAksiJadwal(jenis, p.id, { loadingId: 'loadingTertunda', ulang: muatPasienTertunda });
 }
 
 function toggleUbahTanggalTertunda(i) {
@@ -1276,43 +1739,30 @@ function toggleUbahTanggalTertunda(i) {
   el.style.display = (el.style.display === 'none') ? 'block' : 'none';
 }
 
+// Tombol tanggal cepat (dihitung dari HARI INI): +3, +7, +14 hari, atau Senin depan
+function isiTanggalCepatTertunda(i, hari) {
+  var tgl;
+  if (hari === 'senin') {
+    var h = hariIniDate();
+    var tambah = ((1 - h.getDay() + 7) % 7) || 7;
+    tgl = tambahHari(h, tambah);
+  } else {
+    tgl = tambahHari(hariIniDate(), hari);
+  }
+  document.getElementById('tanggalBaruTertunda' + i).value = toIsoDate(tgl);
+}
+
 function simpanUbahTanggalTertunda(i) {
   var p = pasienListTerakhirTertunda[i];
   if (!p) return;
   var iso = document.getElementById('tanggalBaruTertunda' + i).value;
   if (!iso) { alert('Pilih tanggal baru terlebih dahulu.'); return; }
-  var hapusTunda = document.getElementById('hapusTundaSetelahUbah' + i).checked;
   var geser = document.getElementById('geserBerikutnyaTertunda' + i).checked;
 
   setLoading('loadingTertunda', true);
   document.getElementById('loadingTertunda').innerText = 'Menyimpan perubahan...';
 
-  var tanggalLamaObj = dateOnly(p.dateObj);
-  var parts = iso.split('-');
-  var tanggalBaruObj = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
-  var deltaDays = Math.round((tanggalBaruObj.getTime() - tanggalLamaObj.getTime()) / 86400000);
-
-  loadAllSchedules().then(function (list) {
-    var s = list.find(function (x) { return x.id === p.id; });
-    var ketBaru = s ? s.keterangan : '';
-    if (hapusTunda) ketBaru = ketBaru.replace(/tertunda\s*;?\s*/gi, '').replace(/;\s*$/, '').trim();
-
-    var updates = [sb.from('schedules').update({ tanggal: iso, keterangan: ketBaru }).eq('id', p.id)];
-    if (geser && deltaDays !== 0) {
-      list.forEach(function (row) {
-        if (row.id === p.id) return;
-        if (row.patient_id !== p.patient_id) return;
-        if (dateOnly(row.dateObj).getTime() > tanggalLamaObj.getTime()) {
-          var geseredDate = new Date(row.dateObj.getTime() + deltaDays * 86400000);
-          updates.push(sb.from('schedules').update({ tanggal: toIsoDate(geseredDate) }).eq('id', row.id));
-        }
-      });
-    }
-    return Promise.all(updates);
-  }).then(function (results) {
-    var failed = results.find(function (r) { return r.error; });
-    if (failed) throw failed.error;
-    invalidateCacheAndReload();
+  terapkanUbahTanggal(p.id, iso, geser).then(function () {
     muatPasienTertunda();
   }).catch(function (err) {
     setLoading('loadingTertunda', false);
@@ -1323,7 +1773,7 @@ function simpanUbahTanggalTertunda(i) {
 function hapusJadwalTertunda(i) {
   var p = pasienListTerakhirTertunda[i];
   if (!p) return;
-  var konfirmasi = window.confirm('Yakin mau menghapus jadwal ' + p.nama + ' (Siklus ' + p.siklus + ') pada ' + p.tanggalAsal + '?\n\nTindakan ini tidak bisa dibatalkan.');
+  var konfirmasi = window.confirm('Yakin mau MENGHAPUS jadwal ' + p.nama + ' (Siklus ' + p.siklus + ') pada ' + p.tanggalAsal + '?\n\nHapus hanya untuk salah input dan menghilangkan riwayat. Jika pasien tidak melanjutkan kemo, gunakan tombol Hentikan.\n\nTindakan ini tidak bisa dibatalkan.');
   if (!konfirmasi) return;
 
   setLoading('loadingTertunda', true);
@@ -1377,8 +1827,10 @@ function cariPasienPerluDijadwalkan30Hari() {
     // jadwal terakhir + jumlah total jadwal per pasien (berdasarkan patient_id)
     var terakhirPerPasien = {};
     var jumlahJadwalPerPasien = {};
+    var tundaAktifPasien = {}; // pasien yang punya jadwal tertunda aktif (sudah tampil di tab Tertunda)
     list.forEach(function (s) {
       var key = s.patient_id;
+      if (tertundaAktif(kodeStatusJadwal(s))) tundaAktifPasien[key] = true;
       jumlahJadwalPerPasien[key] = (jumlahJadwalPerPasien[key] || 0) + 1;
       if (!terakhirPerPasien[key] || s.dateObj.getTime() > terakhirPerPasien[key].dateObj.getTime()) {
         terakhirPerPasien[key] = s;
@@ -1391,6 +1843,9 @@ function cariPasienPerluDijadwalkan30Hari() {
     (patientsRes.data || []).forEach(function (p) {
       var last = terakhirPerPasien[p.id];
       if (!last) return; // belum pernah kemo sama sekali, di luar cakupan fitur ini
+      // pasien tertunda aktif, arsip, atau dihentikan tidak perlu diingatkan di sini
+      var kodeLast = kodeStatusJadwal(last);
+      if (tundaAktifPasien[p.id] || kodeLast === 'arsip' || kodeLast === 'dihentikan') return;
 
       var sudahAdaJadwalBaru = list.some(function (s) {
         return s.patient_id === p.id && s.dateObj.getTime() > last.dateObj.getTime();
@@ -1467,15 +1922,45 @@ function muatDashboard() {
 
     var pasienMinggu = {}, pasienBulan = {}, tertundaSet = {};
     var kebutuhan7Hari = {};
+    var tertundaLama = [];
+    var jumlahArsip = 0;
+    var adaProyeksi7Hari = false;
+    var terakhirPerPasienDash = {};
     list.forEach(function (s) {
       var d = dateOnly(s.dateObj);
-      if (d.getTime() >= awalMinggu.getTime() && d.getTime() <= hariIni.getTime()) pasienMinggu[s.nama] = true;
-      if (d.getTime() >= awalBulan.getTime() && d.getTime() <= akhirBulan.getTime()) pasienBulan[s.nama] = true;
-      if (s.keterangan.toLowerCase().indexOf('tertunda') !== -1) tertundaSet[s.nama + '|' + s.tanggal] = true;
+      var kode = kodeStatusJadwal(s);
+      // jumlah pasien kemo dihitung dari jadwal yang sudah ditandai Sudah Kemo
+      if (kode === 'selesai') {
+        if (d.getTime() >= awalMinggu.getTime() && d.getTime() <= hariIni.getTime()) pasienMinggu[s.nama] = true;
+        if (d.getTime() >= awalBulan.getTime() && d.getTime() <= akhirBulan.getTime()) pasienBulan[s.nama] = true;
+      }
+      if (tertundaAktif(kode)) {
+        tertundaSet[s.id] = true;
+        var umur = umurTundaHari(s);
+        if (umur > PERINGATAN_UMUR_TUNDA_HARI) tertundaLama.push({ nama: s.nama, siklus: s.siklus, umur: umur });
+      }
+      if (kode === 'arsip') jumlahArsip++;
+      var lastD = terakhirPerPasienDash[s.patient_id];
+      if (!lastD || s.dateObj.getTime() > lastD.dateObj.getTime()) terakhirPerPasienDash[s.patient_id] = s;
+    });
+    tertundaLama.sort(function (a, b) { return b.umur - a.umur; });
 
-      // Kumpulkan kebutuhan obat 7 hari ke depan (hari ini s/d +6 hari) untuk cek stok kritis
-      if (d.getTime() >= hariIni.getTime() && d.getTime() <= akhir7Hari.getTime()) {
-        s.items.forEach(function (it) {
+    // pasien yang jadwal terakhirnya tertunda / arsip / dihentikan tidak ditandai "berpotensi hilang"
+    var pasienDiabaikanNama = {};
+    Object.keys(terakhirPerPasienDash).forEach(function (pid) {
+      var sl = terakhirPerPasienDash[pid];
+      var kl = kodeStatusJadwal(sl);
+      if (tertundaAktif(kl) || kl === 'arsip' || kl === 'dihentikan') pasienDiabaikanNama[sl.nama.toLowerCase()] = true;
+    });
+
+    // Kebutuhan obat 7 hari ke depan (hari ini s/d +6 hari) untuk cek stok kritis,
+    // berdasarkan proyeksi perencanaan (termasuk pasien tertunda: hari ini + N hari)
+    var proyeksiDash = bangunProyeksi(list);
+    proyeksiDash.forEach(function (pr) {
+      var dp = pr.tanggalPlan;
+      if (dp.getTime() >= hariIni.getTime() && dp.getTime() <= akhir7Hari.getTime()) {
+        if (pr.tentatif) adaProyeksi7Hari = true;
+        pr.items.forEach(function (it) {
           var key = it.obat.toLowerCase();
           if (!kebutuhan7Hari[key]) kebutuhan7Hari[key] = { obat: it.obat, totalJumlah: 0 };
           kebutuhan7Hari[key].totalJumlah += it.jumlah;
@@ -1500,7 +1985,8 @@ function muatDashboard() {
 
     // Ringkasan jadwal hari ini & besok
     function ringkasJadwalTanggal(target) {
-      var arr = list.filter(function (s) { return dateOnly(s.dateObj).getTime() === target.getTime(); });
+      // hanya jadwal pasti (bukan proyeksi tertunda) pada tanggal tsb
+      var arr = proyeksiDash.filter(function (pr) { return !pr.tentatif && pr.tanggalPlan.getTime() === target.getTime(); });
       var totalObat = {};
       arr.forEach(function (s) {
         s.items.forEach(function (it) {
@@ -1525,7 +2011,7 @@ function muatDashboard() {
         var selisihHari = Math.floor((hariIni.getTime() - perkiraanD.getTime()) / 86400000);
         if (selisihHari > 7) {
           var adaJadwalAkanDatang = list.some(function (s) { return s.nama.toLowerCase() === row.nama.toLowerCase() && dateOnly(s.dateObj).getTime() >= hariIni.getTime(); });
-          if (!adaJadwalAkanDatang) pasienBerpotensiHilang.push({ nama: row.nama, terlambatHari: selisihHari });
+          if (!adaJadwalAkanDatang && !pasienDiabaikanNama[row.nama.toLowerCase()]) pasienBerpotensiHilang.push({ nama: row.nama, terlambatHari: selisihHari });
         }
       });
       pasienBerpotensiHilang.sort(function (a, b) { return b.terlambatHari - a.terlambatHari; });
@@ -1535,6 +2021,9 @@ function muatDashboard() {
       totalPasienMingguIni: Object.keys(pasienMinggu).length,
       totalPasienBulanIni: Object.keys(pasienBulan).length,
       totalTertunda: Object.keys(tertundaSet).length,
+      tertundaLama: tertundaLama,
+      jumlahArsip: jumlahArsip,
+      adaProyeksi7Hari: adaProyeksi7Hari,
       stokKritis: stokKritis,
       ringkasanHariIni: ringkasanHariIni,
       ringkasanBesok: ringkasanBesok,
@@ -1554,6 +2043,17 @@ function renderDashboard(r) {
   html += '<div class="card" style="flex:1; text-align:center;"><div style="font-size:26px; font-weight:700; color:var(--success); font-family:var(--font-mono);">' + r.totalPasienBulanIni + '</div><div style="font-size:12px; color:var(--muted);">Pasien Bulan Ini</div></div>';
   html += '<div class="card" style="flex:1; text-align:center;"><div style="font-size:26px; font-weight:700; color:var(--danger); font-family:var(--font-mono);">' + r.totalTertunda + '</div><div style="font-size:12px; color:var(--muted);">Tertunda</div></div>';
   html += '</div>';
+
+  // ===== Peringatan: pasien tertunda terlalu lama (belum ada tanggal baru) =====
+  if (r.tertundaLama && r.tertundaLama.length > 0) {
+    html += '<div class="card" style="margin-bottom:14px; border-left:4px solid var(--danger);">';
+    html += '<div class="nama" style="font-size:14px;"><i class="ti ti-clock-pause" aria-hidden="true" style="color:var(--danger); vertical-align:-2px;"></i> Tertunda Lebih dari ' + PERINGATAN_UMUR_TUNDA_HARI + ' Hari (' + r.tertundaLama.length + ')</div>';
+    html += '<div style="font-size:12px; color:var(--muted); margin-bottom:8px;">Belum ada tanggal baru. Jadwalkan ulang atau hentikan di tab Tertunda.</div>';
+    r.tertundaLama.forEach(function (p) {
+      html += '<div class="obat-item"><span>' + escapeHtml(p.nama) + (p.siklus ? ' &middot; Siklus ' + escapeHtml(p.siklus) : '') + '</span><span style="color:var(--danger); font-weight:600;">' + p.umur + ' hari</span></div>';
+    });
+    html += '</div>';
+  }
 
   // ===== Ringkasan Jadwal Hari Ini & Besok =====
   html += '<div style="display:flex; gap:10px; margin-bottom:14px;">';
@@ -1584,7 +2084,7 @@ function renderDashboard(r) {
   if (r.stokKritis.length > 0) {
     html += '<div class="card" style="margin-bottom:14px; border-left:4px solid var(--danger);">';
     html += '<div class="nama" style="font-size:14px;"><i class="ti ti-alert-triangle" aria-hidden="true" style="color:var(--danger); vertical-align:-2px;"></i> Stok Obat Kritis (' + r.stokKritis.length + ')</div>';
-    html += '<div style="font-size:12px; color:var(--muted); margin-bottom:8px;">Stok saat ini tidak cukup untuk kebutuhan 7 hari ke depan &mdash; segera pesan.</div>';
+    html += '<div style="font-size:12px; color:var(--muted); margin-bottom:8px;">Stok saat ini tidak cukup untuk kebutuhan 7 hari ke depan' + (r.adaProyeksi7Hari ? ' (termasuk proyeksi pasien tertunda)' : '') + ' &mdash; segera pesan.</div>';
     r.stokKritis.forEach(function (item) {
       html += '<div style="padding:8px 0; border-top:1px solid var(--border);">' +
         '<div class="total-item" style="padding:0 0 4px;"><span>' + escapeHtml(item.obat) + '</span></div>' +
@@ -1700,6 +2200,7 @@ function muatGrafikPasien(mode) {
         buckets.push({ mulai: mulai, akhir: akhir, pasienSet: {} });
       }
       list.forEach(function (s) {
+        if (kodeStatusJadwal(s) !== 'selesai') return;
         var d = dateOnly(s.dateObj);
         for (var b = 0; b < buckets.length; b++) {
           if (d.getTime() >= buckets[b].mulai.getTime() && d.getTime() <= buckets[b].akhir.getTime()) { buckets[b].pasienSet[s.nama] = true; break; }
@@ -1715,6 +2216,7 @@ function muatGrafikPasien(mode) {
         bBuckets.push({ tahun: d2.getFullYear(), bulan: d2.getMonth() + 1, pasienSet: {} });
       }
       list.forEach(function (s) {
+        if (kodeStatusJadwal(s) !== 'selesai') return;
         for (var b2 = 0; b2 < bBuckets.length; b2++) {
           if (s.dateObj.getFullYear() === bBuckets[b2].tahun && (s.dateObj.getMonth() + 1) === bBuckets[b2].bulan) { bBuckets[b2].pasienSet[s.nama] = true; break; }
         }
@@ -1854,18 +2356,19 @@ function muatDetailObatCariObat(obat) {
 
     var hariIni = dateOnly(new Date());
     var daftarPemakaian = [];
-    list.forEach(function (s) {
-      s.items.forEach(function (it) {
+    // dari proyeksi perencanaan: pasien tertunda muncul sebagai "proyeksi" (hari ini + N hari)
+    bangunProyeksi(list).forEach(function (pr) {
+      pr.items.forEach(function (it) {
         if (it.obat.toLowerCase() !== obat.toLowerCase()) return;
-        daftarPemakaian.push({ nama: s.nama, siklus: s.siklus, tanggal: s.tanggal, jumlah: it.jumlah, dateObj: s.dateObj });
+        daftarPemakaian.push({ nama: pr.nama, siklus: pr.siklus, tanggal: formatDDMMYYYY(pr.tanggalPlan), jumlah: it.jumlah, dateObj: pr.tanggalPlan, selesai: pr.selesai, tentatif: pr.tentatif });
       });
     });
 
     // Pisahkan jadwal yang akan datang (>= hari ini) dari yang sudah lewat,
     // supaya jadwal PALING DEKAT dengan hari ini selalu tampil paling atas —
     // bukan sekadar jadwal yang paling baru diinput/terjadi.
-    var akanDatang = daftarPemakaian.filter(function (d) { return dateOnly(d.dateObj).getTime() >= hariIni.getTime(); });
-    var sudahLewat = daftarPemakaian.filter(function (d) { return dateOnly(d.dateObj).getTime() < hariIni.getTime(); });
+    var akanDatang = daftarPemakaian.filter(function (d) { return !d.selesai && dateOnly(d.dateObj).getTime() >= hariIni.getTime(); });
+    var sudahLewat = daftarPemakaian.filter(function (d) { return d.selesai; });
 
     akanDatang.sort(function (a, b) { return a.dateObj.getTime() - b.dateObj.getTime(); }); // naik: paling dekat di atas
     sudahLewat.sort(function (a, b) { return b.dateObj.getTime() - a.dateObj.getTime(); }); // turun: riwayat terbaru di atas
@@ -1907,7 +2410,7 @@ function renderDetailObatCariObat(res) {
       html += '<div class="card">' +
         '<div class="nama" style="display:flex; justify-content:space-between; align-items:center;">' +
         '<span>' + escapeHtml(item.nama) + '</span>' + label + '</div>' +
-        '<div style="font-size:12px; color:var(--muted); margin-bottom:4px;">Siklus ' + escapeHtml(item.siklus) + '</div>' +
+        '<div style="font-size:12px; color:var(--muted); margin-bottom:4px;">Siklus ' + escapeHtml(item.siklus) + (item.tentatif ? ' &middot; proyeksi tertunda' : '') + '</div>' +
         '<div class="obat-item"><span>' + item.tanggal + '</span><span class="obat-jumlah">' + item.jumlah + '</span></div></div>';
     });
     html += '</div>';
@@ -2054,6 +2557,8 @@ function submitTambahJadwal() {
   if (totalSiklus > 1 && (!interval || interval < 1)) {
     statusEl.className = 'status-msg error'; statusEl.textContent = 'Interval (hari) wajib diisi untuk membuat lebih dari 1 siklus sekaligus.'; return;
   }
+
+  if (!konfirmasiSiklusLampau(new Date(isoTanggal + 'T00:00:00'), totalSiklus, interval)) return;
 
   document.getElementById('tambahSubmitBtn').disabled = true;
   statusEl.textContent = 'Menyimpan...';
