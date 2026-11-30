@@ -626,7 +626,7 @@ function muatDetailTanggal() {
 // Tombol aksi sesuai status (dipakai di Kalender detail dan tab Tertunda).
 // handler = nama fungsi global bertanda tangan (index, jenis).
 function renderTombolAksiStatus(kode, tglObj, handler, i) {
-  var gaya = 'flex:1; min-width:110px;';
+  var gaya = 'flex:1; min-width:84px;';
   var h = '';
   var tglLewat = selisihHari(tglObj, hariIniDate()) < 0;
   if (kode === 'hariini') {
@@ -671,10 +671,12 @@ function renderJadwalTanggal(detail) {
     html += '<div style="display:flex; gap:6px; margin-top:8px; align-items:stretch; flex-wrap:wrap;">';
     html += renderTombolAksiStatus(p.kode, p.dateObj, 'kalAksi', i);
     if (p.kode !== 'dihentikan') {
-      html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalForm(' + i + ')', 'flex:1; min-width:110px;');
+      html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalForm(' + i + ')', 'flex:1; min-width:84px;');
     }
     html += renderIkonBtnBulat('ti-trash', 'hapusJadwalTanggal(' + i + ')', 'Hapus Jadwal (hanya untuk salah input)');
     html += '</div>';
+
+    if (p.kode === 'hariini' || p.kode === 'belum') html += renderPanelAlasanTunda(i);
 
     html += '<div id="ubahTanggalForm' + i + '" style="display:none; margin-top:8px; background:var(--surface-2); border-radius:8px; padding:8px;">';
     html += '<label style="font-size:11px; font-weight:600; display:block; margin-bottom:3px;">Tanggal Baru</label>';
@@ -696,82 +698,74 @@ function renderJadwalTanggal(detail) {
 }
 
 // ---------------------------------------------------------------------
-// DIALOG ALASAN TUNDA — jawaban cepat yang bisa diklik + "Lainnya" (isi sendiri).
-// Dibuat lewat JS (index.html tidak berubah). callback(alasan) dipanggil
-// setelah dipilih; Batal / klik di luar kotak = tidak terjadi apa-apa.
+// ALASAN TUNDA CEPAT — pilihan yang bisa diklik langsung DI DALAM kartu pasien
+// (tanpa jendela pop-up). Klik "Tunda" membuka panel kecil di kartu itu;
+// klik salah satu alasan = langsung tersimpan sebagai tertunda.
+// "Lainnya" membuka kolom ketik singkat.
 // ---------------------------------------------------------------------
 var ALASAN_TUNDA_CEPAT = [
-  'Pasien tidak datang',
-  'Menunggu lab / lab belum memenuhi syarat',
-  'Perbaikan KU',
-  'Obat kosong'
+  { teks: 'Pasien tidak datang', ikon: 'ti-user-x' },
+  { teks: 'Menunggu lab / lab belum memenuhi syarat', ikon: 'ti-flask' },
+  { teks: 'Perbaikan KU', ikon: 'ti-heartbeat' },
+  { teks: 'Obat kosong', ikon: 'ti-pill' }
 ];
 
-function pilihAlasanTunda(judul, callback) {
-  var lama = document.getElementById('dialogAlasanTunda');
-  if (lama && lama.parentNode) lama.parentNode.removeChild(lama);
-
-  var overlay = document.createElement('div');
-  overlay.id = 'dialogAlasanTunda';
-  overlay.style.cssText = 'position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.45); z-index:9999; display:flex; align-items:center; justify-content:center; padding:16px;';
-
-  var kotak = document.createElement('div');
-  kotak.style.cssText = 'background:var(--surface, #fff); color:var(--text, #1b1f1d); border-radius:14px; padding:16px; width:100%; max-width:380px; box-shadow:0 10px 30px rgba(0,0,0,0.25);';
-
-  var html = '<div style="font-weight:700; font-size:14px; margin-bottom:2px;">Alasan tertunda</div>';
-  html += '<div style="font-size:12px; color:var(--muted, #6b746f); margin-bottom:12px;">' + escapeHtml(judul) + '</div>';
-  html += '<div style="display:flex; flex-direction:column; gap:8px;">';
-  ALASAN_TUNDA_CEPAT.forEach(function (a) {
-    html += '<button type="button" class="btn-neutral" data-aksi="cepat" data-alasan="' + escapeHtml(a) + '" style="padding:10px 12px; font-size:13px; text-align:left;">' + escapeHtml(a) + '</button>';
+function renderPanelAlasanTunda(i) {
+  var chip = 'border:1px solid var(--border-strong); background:var(--surface); color:var(--text); border-radius:16px; padding:6px 12px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:5px;';
+  var h = '<div id="alasanTundaPanel' + i + '" style="display:none; margin-top:8px; background:var(--surface-2); border-radius:8px; padding:8px;">';
+  h += '<div style="font-size:11px; font-weight:600; margin-bottom:6px;">Pilih alasan tertunda <span style="font-weight:400; color:var(--muted);">(klik = langsung tersimpan)</span></div>';
+  h += '<div style="display:flex; flex-wrap:wrap; gap:6px;">';
+  ALASAN_TUNDA_CEPAT.forEach(function (a, k) {
+    h += '<button type="button" onclick="kalTundaPilih(' + i + ',' + k + ')" style="' + chip + '"><i class="ti ' + a.ikon + '" aria-hidden="true"></i> ' + escapeHtml(a.teks) + '</button>';
   });
-  html += '<button type="button" class="btn-neutral" data-aksi="lainnya" style="padding:10px 12px; font-size:13px; text-align:left;">Lainnya (isi sendiri)</button>';
-  html += '</div>';
-  html += '<div id="alasanLainnyaWrap" style="display:none; margin-top:10px;">' +
-    '<input type="text" id="alasanLainnyaInput" maxlength="120" placeholder="Tulis alasan singkat" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong, #ccc); font-size:13px; margin-bottom:8px;">' +
-    '<button type="button" class="btn-primary" data-aksi="simpan" style="padding:8px 12px; font-size:13px;">Simpan Tertunda</button></div>';
-  html += '<button type="button" data-aksi="batal" style="margin-top:12px; width:100%; background:none; border:none; color:var(--muted, #6b746f); font-size:12px; cursor:pointer; padding:6px;">Batal</button>';
-  kotak.innerHTML = html;
-  overlay.appendChild(kotak);
+  h += '<button type="button" onclick="kalTundaLainnya(' + i + ')" style="' + chip + ' border-style:dashed;"><i class="ti ti-pencil" aria-hidden="true"></i> Lainnya</button>';
+  h += '</div>';
+  h += '<div id="alasanLainnyaWrap' + i + '" style="display:none; margin-top:8px;">' +
+    '<input type="text" id="alasanLainnyaInput' + i + '" maxlength="120" placeholder="Tulis alasan singkat" onkeydown="if(event.key===\'Enter\'){kalTundaSimpanLainnya(' + i + ');}" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong); font-size:13px; margin-bottom:6px;">' +
+    '<button type="button" class="btn-danger" onclick="kalTundaSimpanLainnya(' + i + ')" style="padding:8px 12px;">Simpan Tertunda</button></div>';
+  h += '</div>';
+  return h;
+}
 
-  function tutup() { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); }
+function toggleAlasanTundaPanel(i) {
+  var el = document.getElementById('alasanTundaPanel' + i);
+  if (!el) return;
+  var buka = (el.style.display === 'none');
+  el.style.display = buka ? 'block' : 'none';
+  if (buka) {
+    var ubah = document.getElementById('ubahTanggalForm' + i);
+    if (ubah) ubah.style.display = 'none';
+  }
+}
 
-  kotak.addEventListener('click', function (e) {
-    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
-    if (!btn) return;
-    var aksi = btn.getAttribute('data-aksi');
-    if (aksi === 'cepat') {
-      tutup();
-      callback(btn.getAttribute('data-alasan'));
-    } else if (aksi === 'lainnya') {
-      kotak.querySelector('#alasanLainnyaWrap').style.display = 'block';
-      kotak.querySelector('#alasanLainnyaInput').focus();
-    } else if (aksi === 'simpan') {
-      var v = kotak.querySelector('#alasanLainnyaInput').value.trim();
-      if (!v) { kotak.querySelector('#alasanLainnyaInput').focus(); return; }
-      tutup();
-      callback(v);
-    } else if (aksi === 'batal') {
-      tutup();
-    }
-  });
-  kotak.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && e.target && e.target.id === 'alasanLainnyaInput') {
-      var v = e.target.value.trim();
-      if (!v) return;
-      tutup();
-      callback(v);
-    }
-  });
-  overlay.addEventListener('click', function (e) { if (e.target === overlay) tutup(); });
+function kalTundaPilih(i, k) {
+  var p = pasienListTerakhirTanggal[i];
+  var a = ALASAN_TUNDA_CEPAT[k];
+  if (!p || !a) return;
+  jalankanAksiJadwal('tunda', p.id, { loadingId: 'loadingKalDetail', ulang: function () { muatKalender(); muatDetailTanggal(); } }, a.teks);
+}
 
-  document.body.appendChild(overlay);
+function kalTundaLainnya(i) {
+  var wrap = document.getElementById('alasanLainnyaWrap' + i);
+  if (wrap) wrap.style.display = 'block';
+  var inp = document.getElementById('alasanLainnyaInput' + i);
+  if (inp && inp.focus) inp.focus();
+}
+
+function kalTundaSimpanLainnya(i) {
+  var inp = document.getElementById('alasanLainnyaInput' + i);
+  var v = inp ? (inp.value || '').trim() : '';
+  if (!v) { if (inp && inp.focus) inp.focus(); return; }
+  var p = pasienListTerakhirTanggal[i];
+  if (!p) return;
+  jalankanAksiJadwal('tunda', p.id, { loadingId: 'loadingKalDetail', ulang: function () { muatKalender(); muatDetailTanggal(); } }, v);
 }
 
 // ---------------------------------------------------------------------
 // AKSI STATUS JADWAL (dipakai Kalender detail & tab Tertunda)
 // jenis: selesai | tunda | batalTunda | batalSelesai | hentikan | aktifkan
 // ui: { loadingId: id elemen loading, ulang: fungsi muat ulang tampilan }
-// alasanTerpilih: dipakai internal oleh aksi 'tunda' setelah alasan dipilih di dialog
+// alasanTerpilih: alasan untuk aksi 'tunda' (dari panel alasan cepat di kartu)
 // Tidak ada baris yang dihapus; semua perubahan hanya mengubah status/catatan.
 // ---------------------------------------------------------------------
 function jalankanAksiJadwal(jenis, id, ui, alasanTerpilih) {
@@ -799,12 +793,12 @@ function jalankanAksiJadwal(jenis, id, ui, alasanTerpilih) {
 
   } else if (jenis === 'tunda') {
     if (kode !== 'hariini' && kode !== 'belum') return;
-    if (alasanTerpilih === undefined) {
-      // tampilkan pilihan alasan cepat, lalu lanjutkan dengan alasan yang dipilih
-      pilihAlasanTunda(judul, function (a) { jalankanAksiJadwal('tunda', id, ui, a); });
-      return;
-    }
     alasan = alasanTerpilih;
+    if (alasan === undefined) {
+      // cadangan: normalnya alasan dipilih lewat panel di kartu (kalTundaPilih / kalTundaSimpanLainnya)
+      alasan = window.prompt('Alasan tertunda (boleh dikosongkan):\n' + judul, '');
+      if (alasan === null) return;
+    }
     rencana = [{ id: s.id, fields: { status: 'tertunda', keterangan: gabungKet(buatTandaTertunda(alasan), bersihkanTandaTertunda(s.keterangan)), ditandai_oleh: email, tanggal_ditandai: sekarang } }];
     logAksi = 'jadwal_tunda';
     teksLoading = 'Menandai tertunda...';
@@ -879,6 +873,7 @@ function jalankanAksiJadwal(jenis, id, ui, alasanTerpilih) {
 function kalAksi(i, jenis) {
   var p = pasienListTerakhirTanggal[i];
   if (!p) return;
+  if (jenis === 'tunda') { toggleAlasanTundaPanel(i); return; } // alasan dipilih di dalam kartu
   jalankanAksiJadwal(jenis, p.id, { loadingId: 'loadingKalDetail', ulang: function () { muatKalender(); muatDetailTanggal(); } });
 }
 
@@ -928,7 +923,12 @@ function terapkanUbahTanggal(id, iso, geser) {
 
 function toggleUbahTanggalForm(i) {
   var el = document.getElementById('ubahTanggalForm' + i);
-  el.style.display = (el.style.display === 'none') ? 'block' : 'none';
+  var buka = (el.style.display === 'none');
+  el.style.display = buka ? 'block' : 'none';
+  if (buka) {
+    var panel = document.getElementById('alasanTundaPanel' + i);
+    if (panel) panel.style.display = 'none';
+  }
 }
 
 function simpanUbahTanggal(i) {
@@ -1741,7 +1741,7 @@ function kartuTertunda(p, i) {
   html += '<div style="display:flex; gap:6px; margin-top:8px; align-items:stretch; flex-wrap:wrap;">';
   html += renderTombolAksiStatus(p.kode, p.dateObj, 'tundaAksi', i);
   if (p.kode !== 'dihentikan') {
-    html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalTertunda(' + i + ')', 'flex:1; min-width:110px;');
+    html += renderIkonBtn('ti-pencil', 'Ubah', 'btn-accent', 'toggleUbahTanggalTertunda(' + i + ')', 'flex:1; min-width:84px;');
   }
   html += renderIkonBtnBulat('ti-trash', 'hapusJadwalTertunda(' + i + ')', 'Hapus Jadwal (hanya untuk salah input)');
   html += '</div>';
