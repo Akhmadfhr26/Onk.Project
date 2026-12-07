@@ -463,7 +463,12 @@ function simpanBeberapaSiklusJadwal(patientId, tanggalAwalObj, siklusAwal, siklu
   for (var c = 0; c < totalSiklus; c++) {
     var tglSiklus = new Date(tanggalAwalObj.getTime() + c * (interval || 0) * 86400000);
     var siklusLabel = isNaN(siklusAwalNum) ? siklusAwal : String(siklusAwalNum + c);
-    var barisJadwal = { patient_id: patientId, tanggal: toIsoDate(tglSiklus), siklus: siklusLabel };
+    // Semua baris WAJIB punya kolom yang sama: pada insert massal, kolom yang hilang
+    // di sebagian baris dikirim sebagai NULL dan melanggar not-null pada kolom status.
+    var barisJadwal = {
+      patient_id: patientId, tanggal: toIsoDate(tglSiklus), siklus: siklusLabel,
+      status: 'terjadwal', ditandai_oleh: null, tanggal_ditandai: null
+    };
     // siklus bertanggal lampau (input data historis) langsung dicatat selesai,
     // supaya tidak otomatis terbaca "Tertunda Otomatis"
     if (selisihHari(tglSiklus, hariIniDate()) < 0) {
@@ -1874,22 +1879,29 @@ function terapkanSelesaiDenganTanggal(id, iso, geser) {
   var delta = selisihHari(tglBaru, s.dateObj);
   var ket = bersihkanTandaTertunda(s.keterangan);
   if (delta !== 0) ket = gabungKet('Jadwal asal ' + s.tanggal + ', kemo dilakukan ' + formatDDMMYYYY(tglBaru), ket);
-  var fields = {
-    tanggal: iso, status: 'selesai', keterangan: ket,
-    ditandai_oleh: userEmailSaatIni(), tanggal_ditandai: new Date().toISOString()
-  };
-  var updates = [updateJadwal(s.id, fields)];
+  var email = userEmailSaatIni();
+  var sekarang = new Date().toISOString();
   var jumlahGeser = 0;
-  if (geser && delta !== 0) {
-    allSchedulesCache.forEach(function (row) {
-      if (row.id === s.id || row.patient_id !== s.patient_id) return;
-      if (selisihHari(row.dateObj, s.dateObj) <= 0) return;
-      if (row.status !== 'terjadwal' && row.status !== 'tertunda') return;
-      updates.push(updateJadwal(row.id, { tanggal: toIsoDate(tambahHari(row.dateObj, delta)) }));
-      jumlahGeser++;
-    });
+
+  // Langkah 1: pindahkan tanggal (+ geser jadwal berikutnya) — pola yang sama dengan tombol Ubah.
+  // Langkah 2: tandai selesai — pola yang sama dengan tombol Sudah Kemo biasa.
+  // Dipisah supaya tiap update hanya memakai kombinasi kolom yang sudah terbukti jalan.
+  var langkah1 = [];
+  if (delta !== 0) {
+    langkah1.push(updateJadwal(s.id, { tanggal: iso }));
+    if (geser) {
+      allSchedulesCache.forEach(function (row) {
+        if (row.id === s.id || row.patient_id !== s.patient_id) return;
+        if (selisihHari(row.dateObj, s.dateObj) <= 0) return;
+        if (row.status !== 'terjadwal' && row.status !== 'tertunda') return;
+        langkah1.push(updateJadwal(row.id, { tanggal: toIsoDate(tambahHari(row.dateObj, delta)) }));
+        jumlahGeser++;
+      });
+    }
   }
-  return Promise.all(updates).then(function () {
+  return Promise.all(langkah1).then(function () {
+    return updateJadwal(s.id, { status: 'selesai', keterangan: ket, ditandai_oleh: email, tanggal_ditandai: sekarang });
+  }).then(function () {
     catatLogJadwal('jadwal_selesai', s.nama + ' (Siklus ' + (s.siklus || '-') + ') jadwal ' + s.tanggal + ', kemo ' + formatDDMMYYYY(tglBaru) + (jumlahGeser ? ' (+' + jumlahGeser + ' jadwal berikutnya digeser)' : ''));
     invalidateCacheAndReload();
   });
