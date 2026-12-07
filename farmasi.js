@@ -1747,6 +1747,25 @@ function kartuTertunda(p, i) {
   html += '</div>';
 
   if (p.kode !== 'dihentikan') {
+    // Panel "Sudah Kemo": minta tanggal kemo sebenarnya (karena pasien bisa lupa diklik pada harinya)
+    var tglAsalIso = toIsoDate(p.dateObj);
+    var hariIniIso = toIsoDate(hariIniDate());
+    var defIso = (tglAsalIso <= hariIniIso) ? tglAsalIso : hariIniIso;
+    html += '<div id="selesaiTertunda' + i + '" style="display:none; margin-top:8px; background:var(--surface-2); border-radius:8px; padding:8px;">';
+    html += '<div style="font-size:11px; font-weight:600; margin-bottom:6px;">Kapan pasien menjalani kemoterapi?</div>';
+    html += '<label style="font-size:11px; font-weight:600; display:block; margin-bottom:3px;">Tanggal Kemo (sebenarnya)</label>';
+    html += '<input type="date" id="tanggalSelesaiTertunda' + i + '" value="' + defIso + '" max="' + hariIniIso + '" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong); font-size:13px; margin-bottom:6px;">';
+    html += '<div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">';
+    html += '<button type="button" class="btn-neutral" onclick="isiTanggalSelesaiTertunda(' + i + ',\'asal\')" style="flex:1; min-width:90px; padding:6px;">Sesuai jadwal</button>';
+    html += '<button type="button" class="btn-neutral" onclick="isiTanggalSelesaiTertunda(' + i + ',0)" style="flex:1; min-width:70px; padding:6px;">Hari ini</button>';
+    html += '<button type="button" class="btn-neutral" onclick="isiTanggalSelesaiTertunda(' + i + ',-1)" style="flex:1; min-width:70px; padding:6px;">Kemarin</button>';
+    html += '</div>';
+    html += '<label style="display:flex; align-items:center; gap:6px; font-size:11px;">';
+    html += '<input type="checkbox" id="geserSelesaiTertunda' + i + '" checked style="width:auto; margin:0;"> Geser juga jadwal berikutnya jika tanggal kemo berbeda dari jadwal asal (' + p.tanggalAsal + ')';
+    html += '</label>';
+    html += '<button type="button" onclick="simpanSelesaiTertunda(' + i + ')" class="btn-primary" style="margin-top:8px;">Simpan Sudah Kemo</button>';
+    html += '</div>';
+
     html += '<div id="ubahTanggalTertunda' + i + '" style="display:none; margin-top:8px; background:var(--surface-2); border-radius:8px; padding:8px;">';
     html += '<label style="font-size:11px; font-weight:600; display:block; margin-bottom:3px;">Tanggal Baru</label>';
     html += '<input type="date" id="tanggalBaruTertunda' + i + '" min="' + toIsoDate(hariIniDate()) + '" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border-strong); font-size:13px; margin-bottom:6px;">';
@@ -1808,12 +1827,90 @@ function renderTertunda(detail) {
 function tundaAksi(i, jenis) {
   var p = pasienListTerakhirTertunda[i];
   if (!p) return;
+  // "Sudah Kemo" di tab Tertunda: minta tanggal kemo sebenarnya dulu (lihat toggleSelesaiTertunda)
+  if (jenis === 'selesai') { toggleSelesaiTertunda(i); return; }
   jalankanAksiJadwal(jenis, p.id, { loadingId: 'loadingTertunda', ulang: muatPasienTertunda });
 }
 
 function toggleUbahTanggalTertunda(i) {
   var el = document.getElementById('ubahTanggalTertunda' + i);
-  el.style.display = (el.style.display === 'none') ? 'block' : 'none';
+  var buka = (el.style.display === 'none');
+  el.style.display = buka ? 'block' : 'none';
+  var ps = document.getElementById('selesaiTertunda' + i);
+  if (buka && ps) ps.style.display = 'none';
+}
+
+function toggleSelesaiTertunda(i) {
+  var el = document.getElementById('selesaiTertunda' + i);
+  if (!el) return;
+  var buka = (el.style.display === 'none');
+  el.style.display = buka ? 'block' : 'none';
+  var pu = document.getElementById('ubahTanggalTertunda' + i);
+  if (buka && pu) pu.style.display = 'none';
+}
+
+// Tombol tanggal cepat panel "Sudah Kemo": 'asal' = tanggal jadwal asal, angka = hari ini + n
+function isiTanggalSelesaiTertunda(i, n) {
+  var p = pasienListTerakhirTertunda[i];
+  if (!p) return;
+  var tgl = (n === 'asal') ? p.dateObj : tambahHari(hariIniDate(), n);
+  if (selisihHari(tgl, hariIniDate()) > 0) tgl = hariIniDate();
+  document.getElementById('tanggalSelesaiTertunda' + i).value = toIsoDate(tgl);
+}
+
+// Tandai jadwal tertunda sebagai SUDAH KEMO dengan tanggal kemo yang sebenarnya.
+// - tanggal jadwal diganti ke tanggal kemo sebenarnya (tanggal asal dicatat di keterangan)
+// - opsional: jadwal berikutnya pasien yang sama ikut bergeser dengan selisih hari yang sama
+function terapkanSelesaiDenganTanggal(id, iso, geser) {
+  var s = cariJadwalCache(id);
+  if (!s) return Promise.reject(new Error('Jadwal tidak ditemukan. Muat ulang halaman.'));
+  var kode = kodeStatusJadwal(s);
+  if (kode === 'dihentikan') return Promise.reject(new Error('Jadwal ini berstatus Dihentikan. Aktifkan kembali dulu.'));
+  var pr = iso.split('-');
+  var tglBaru = new Date(parseInt(pr[0], 10), parseInt(pr[1], 10) - 1, parseInt(pr[2], 10));
+  if (selisihHari(tglBaru, hariIniDate()) > 0) {
+    return Promise.reject(new Error('Tanggal kemo tidak boleh di masa depan.'));
+  }
+  var delta = selisihHari(tglBaru, s.dateObj);
+  var ket = bersihkanTandaTertunda(s.keterangan);
+  if (delta !== 0) ket = gabungKet('Jadwal asal ' + s.tanggal + ', kemo dilakukan ' + formatDDMMYYYY(tglBaru), ket);
+  var fields = {
+    tanggal: iso, status: 'selesai', keterangan: ket,
+    ditandai_oleh: userEmailSaatIni(), tanggal_ditandai: new Date().toISOString()
+  };
+  var updates = [updateJadwal(s.id, fields)];
+  var jumlahGeser = 0;
+  if (geser && delta !== 0) {
+    allSchedulesCache.forEach(function (row) {
+      if (row.id === s.id || row.patient_id !== s.patient_id) return;
+      if (selisihHari(row.dateObj, s.dateObj) <= 0) return;
+      if (row.status !== 'terjadwal' && row.status !== 'tertunda') return;
+      updates.push(updateJadwal(row.id, { tanggal: toIsoDate(tambahHari(row.dateObj, delta)) }));
+      jumlahGeser++;
+    });
+  }
+  return Promise.all(updates).then(function () {
+    catatLogJadwal('jadwal_selesai', s.nama + ' (Siklus ' + (s.siklus || '-') + ') jadwal ' + s.tanggal + ', kemo ' + formatDDMMYYYY(tglBaru) + (jumlahGeser ? ' (+' + jumlahGeser + ' jadwal berikutnya digeser)' : ''));
+    invalidateCacheAndReload();
+  });
+}
+
+function simpanSelesaiTertunda(i) {
+  var p = pasienListTerakhirTertunda[i];
+  if (!p) return;
+  var iso = document.getElementById('tanggalSelesaiTertunda' + i).value;
+  if (!iso) { alert('Isi tanggal kemoterapi terlebih dahulu.'); return; }
+  var geser = document.getElementById('geserSelesaiTertunda' + i).checked;
+
+  setLoading('loadingTertunda', true);
+  document.getElementById('loadingTertunda').innerText = 'Menyimpan tanggal kemo...';
+
+  terapkanSelesaiDenganTanggal(p.id, iso, geser).then(function () {
+    muatPasienTertunda();
+  }).catch(function (err) {
+    setLoading('loadingTertunda', false);
+    alert('Gagal: ' + err.message);
+  });
 }
 
 // Tombol tanggal cepat (dihitung dari HARI INI): +3, +7, +14 hari, atau Senin depan
