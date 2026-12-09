@@ -62,6 +62,7 @@
       <button class="tab-btn" id="tabBtnRiwayat" onclick="switchTab('riwayat')"><i class="ti ti-users" aria-hidden="true"></i> Daftar Pasien</button>
       <button class="tab-btn" id="tabBtnTertunda" onclick="switchTab('tertunda')"><i class="ti ti-clock-pause" aria-hidden="true"></i> Tertunda</button>
       <button class="tab-btn" id="tabBtnCariObat" onclick="switchTab('cariobat')"><i class="ti ti-pill" aria-hidden="true"></i> Cari Obat</button>
+      <button class="tab-btn" id="tabBtnLog" onclick="switchTab('log')"><i class="ti ti-history" aria-hidden="true"></i> Log Aktivitas</button>
 
       <div class="sidebar-section-label" id="sidebarLabelPerawat">Perawat</div>
       <button class="tab-btn" id="tabBtnKalenderPerawat" onclick="switchTab('kalenderPerawat')"><i class="ti ti-calendar" aria-hidden="true"></i> Kalender</button>
@@ -91,20 +92,26 @@
           </div>
         </div>
 
-        <div class="kal-nav">
-          <button onclick="gantiBulanKalender(-1)">‹</button>
-          <div class="kal-bulan-label" id="kalBulanLabel">Memuat...</div>
-          <button onclick="gantiBulanKalender(1)">›</button>
-        </div>
-        <div class="kal-grid" id="kalHariLabelRow"></div>
-        <div class="kal-grid" id="kalGrid" style="margin-top:4px;"></div>
-        <div id="loadingKalender" class="loading-msg">Memuat...</div>
-        <div id="loadingKalenderSkeleton" class="skel-container" style="display:none;"></div>
+        <div class="kal-layout">
+          <div class="kal-left">
+            <div class="kal-nav">
+              <button onclick="gantiBulanKalender(-1)">‹</button>
+              <div class="kal-bulan-label" id="kalBulanLabel">Memuat...</div>
+              <button onclick="gantiBulanKalender(1)">›</button>
+            </div>
+            <div class="kal-grid" id="kalHariLabelRow"></div>
+            <div class="kal-grid" id="kalGrid" style="margin-top:4px;"></div>
+            <div id="loadingKalender" class="loading-msg">Memuat...</div>
+            <div id="loadingKalenderSkeleton" class="skel-container" style="display:none;"></div>
+          </div>
 
-        <div id="kalDetailLabel" style="font-weight:bold; font-size:15px; text-align:center; margin-top:20px;"></div>
-        <div id="loadingKalDetail" class="loading-msg">Memuat jadwal...</div>
-        <div id="loadingKalDetailSkeleton" class="skel-container" style="display:none;"></div>
-        <div id="kalDetailContainer"></div>
+          <div class="kal-right" id="kalRightPanel">
+            <div id="kalDetailLabel" class="kal-detail-label"></div>
+            <div id="loadingKalDetail" class="loading-msg">Memuat jadwal...</div>
+            <div id="loadingKalDetailSkeleton" class="skel-container" style="display:none;"></div>
+            <div id="kalDetailContainer"></div>
+          </div>
+        </div>
       </div>
 
       <!-- ===== TAB 2: KEBUTUHAN OBAT (FARMASI) ===== -->
@@ -282,6 +289,43 @@
 
         <button class="btn-primary" id="tambahSubmitBtn" onclick="submitTambahJadwal()" style="max-width:260px;">Simpan Jadwal</button>
         <div class="status-msg" id="tambahStatus"></div>
+      </div>
+
+      <!-- ===== TAB LOG AKTIVITAS (FARMASI) =====
+           Menampilkan isi tabel activity_log: siapa mengubah apa dan kapan.
+           Filter tanggal diambil dari server; filter jenis aksi & pencarian
+           dilakukan langsung di browser dari data yang sudah termuat. -->
+      <div id="tabLog" style="display:none">
+        <div class="form-row-2">
+          <div>
+            <label class="field-label">Dari Tanggal</label>
+            <input type="date" id="logMulai">
+          </div>
+          <div>
+            <label class="field-label">Sampai Tanggal</label>
+            <input type="date" id="logAkhir">
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div>
+            <label class="field-label">Jenis Aksi</label>
+            <select id="logFilterAksi"><option value="">Semua aksi</option></select>
+          </div>
+          <div>
+            <label class="field-label">Cari Pengguna / Detail</label>
+            <input type="text" id="logCari" placeholder="Nama pasien, obat, atau email..." autocomplete="off">
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; margin-bottom:14px; flex-wrap:wrap;">
+          <button type="button" class="btn-primary" onclick="muatLog()" style="max-width:200px; margin-bottom:0;">Tampilkan Log</button>
+          <button type="button" class="btn-secondary" onclick="logRentangCepat(0)">Hari Ini</button>
+          <button type="button" class="btn-secondary" onclick="logRentangCepat(6)">7 Hari</button>
+          <button type="button" class="btn-secondary" onclick="logRentangCepat(29)">30 Hari</button>
+        </div>
+        <div id="logRingkasan" style="font-size:12px; color:var(--muted); margin-bottom:10px;"></div>
+        <div id="loadingLog" class="loading-msg" style="display:none;">Memuat log...</div>
+        <div id="loadingLogSkeleton" class="skel-container" style="display:none;"></div>
+        <div id="logContainer"></div>
       </div>
 
       <!-- ===== TAB PERAWAT 1: KALENDER ===== -->

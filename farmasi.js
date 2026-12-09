@@ -581,6 +581,10 @@ function pilihTanggalKalender(tgl) {
   tanggalAktif = new Date(bulanKalenderAktif.getFullYear(), bulanKalenderAktif.getMonth(), tgl);
   renderKalenderGrid(bulanKalenderAktif.getFullYear(), bulanKalenderAktif.getMonth() + 1, kalHariDataTerakhir);
   muatDetailTanggal();
+  // Layout bertumpuk (layar sempit): geser otomatis ke daftar jadwal.
+  // Layout 2 kolom: panel sudah terlihat di samping, tidak perlu scroll.
+  var rp = document.getElementById('kalRightPanel');
+  if (rp && getComputedStyle(rp).position !== 'sticky') rp.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function infoStatusTeks(s, kode) {
@@ -966,6 +970,7 @@ function hapusJadwalTanggal(i) {
 
   sb.from('schedules').delete().eq('id', p.id).then(function (res) {
     if (res.error) throw res.error;
+    catatLogJadwal('jadwal_dihapus', p.nama + ' (Siklus ' + (p.siklus || '-') + ') jadwal ' + tanggalTerakhirUntukTertunda);
     invalidateCacheAndReload();
     muatDetailTanggal();
   }).catch(function (err) {
@@ -1264,6 +1269,7 @@ function submitUpdateStok() {
     if (res.error) { statusEl.className = 'status-msg error'; statusEl.textContent = 'Gagal: ' + res.error.message; return; }
     statusEl.className = 'status-msg ok';
     statusEl.textContent = 'Stok berhasil diupdate.';
+    catatLogJadwal('stok_update', valid.map(function (r) { return r.obat.trim() + ' = ' + r.jumlah; }).join('; '));
     currentStokRows = [{ obat: '', jumlah: '' }];
     renderStokRowsTable();
     invalidateCacheAndReload();
@@ -1400,6 +1406,7 @@ function submitPemakaianObat() {
     if (res && res.error) { statusEl.className = 'status-msg error'; statusEl.textContent = 'Gagal: ' + res.error.message; return; }
     statusEl.className = 'status-msg ok';
     statusEl.textContent = 'Pemakaian berhasil dicatat, stok terupdate.';
+    catatLogJadwal('stok_pemakaian', valid.map(function (r) { return r.obat.trim() + ' -' + r.jumlah; }).join('; '));
     currentPemakaianRows = [{ obat: '', jumlah: '' }];
     renderPemakaianRowsTable();
     invalidateCacheAndReload();
@@ -1574,6 +1581,7 @@ function hapusJadwalRiwayat(i) {
 
   sb.from('schedules').delete().eq('id', p.id).then(function (res) {
     if (res.error) throw res.error;
+    catatLogJadwal('jadwal_dihapus', riwayatPasienAktif + ' (Siklus ' + (p.siklus || '-') + ') jadwal ' + p.tanggal);
     invalidateCacheAndReload();
     muatRiwayatPasienDetail(riwayatPasienAktif);
   }).catch(function (err) {
@@ -1676,6 +1684,7 @@ function submitTambahJadwalRiwayat() {
     document.getElementById('riwayatTambahSubmitBtn').disabled = false;
     statusEl.className = 'status-msg ok';
     statusEl.textContent = 'Berhasil! ' + jumlahSiklusDibuat + ' siklus tersimpan.';
+    catatLogJadwal('jadwal_ditambah', nama + ' (Siklus ' + siklusAwal + (siklusAkhir !== siklusAwal ? '-' + siklusAkhir : '') + ') mulai ' + isoTanggal);
     invalidateCacheAndReload();
     document.getElementById('riwayatTambahSiklusAkhir').value = '';
     muatRiwayatPasienDetail(nama);
@@ -1967,6 +1976,7 @@ function hapusJadwalTertunda(i) {
 
   sb.from('schedules').delete().eq('id', p.id).then(function (res) {
     if (res.error) throw res.error;
+    catatLogJadwal('jadwal_dihapus', p.nama + ' (Siklus ' + (p.siklus || '-') + ') jadwal ' + p.tanggalAsal);
     invalidateCacheAndReload();
     muatPasienTertunda();
   }).catch(function (err) {
@@ -2764,6 +2774,7 @@ function submitTambahJadwal() {
     document.getElementById('tambahSubmitBtn').disabled = false;
     statusEl.className = 'status-msg ok';
     statusEl.textContent = 'Berhasil! ' + jumlahSiklusDibuat + ' siklus tersimpan.';
+    catatLogJadwal('jadwal_ditambah', nama + ' (Siklus ' + siklusAwal + (siklusAkhir !== siklusAwal ? '-' + siklusAkhir : '') + ') mulai ' + isoTanggal);
     invalidateCacheAndReload();
     document.getElementById('tambahSiklusAkhir').value = '';
   }).catch(function (err) {
@@ -2779,3 +2790,147 @@ function submitTambahJadwal() {
 // tanpa jeda saat pertama kali tab "Kebutuhan Obat" dibuka.
 // =====================================================================
 muatStokLookupMap();
+
+
+// =====================================================================
+// TAB LOG AKTIVITAS (FARMASI)
+// Membaca tabel activity_log (diisi oleh catatLogJadwal). Tanggal difilter
+// di server; jenis aksi + kata kunci difilter di browser dari data yang
+// sudah termuat, jadi mengetik di kolom cari langsung memperbarui daftar.
+// =====================================================================
+var LOG_LIMIT = 1000;
+var logDataTerakhir = [];
+var logSudahInit = false;
+
+var LABEL_AKSI_LOG = {
+  jadwal_selesai:      { teks: 'Ditandai Sudah Kemo',  warna: 'var(--success)' },
+  jadwal_batal_selesai:{ teks: 'Batal Sudah Kemo',     warna: 'var(--muted)' },
+  jadwal_tunda:        { teks: 'Ditunda',              warna: 'var(--danger)' },
+  jadwal_batal_tunda:  { teks: 'Batal Tunda',          warna: 'var(--muted)' },
+  jadwal_dihentikan:   { teks: 'Dihentikan',           warna: 'var(--danger)' },
+  jadwal_diaktifkan:   { teks: 'Diaktifkan Kembali',   warna: 'var(--success)' },
+  jadwal_diubah:       { teks: 'Tanggal Diubah',       warna: 'var(--accent-dim)' },
+  jadwal_ditambah:     { teks: 'Jadwal Ditambah',      warna: 'var(--success)' },
+  jadwal_dihapus:      { teks: 'Jadwal Dihapus',       warna: 'var(--danger)' },
+  stok_update:         { teks: 'Update Stok',          warna: 'var(--accent-dim)' },
+  stok_pemakaian:      { teks: 'Pemakaian Obat',       warna: 'var(--accent-dim)' }
+};
+function infoAksiLog(kode) {
+  if (LABEL_AKSI_LOG[kode]) return LABEL_AKSI_LOG[kode];
+  var teks = String(kode || '-').replace(/_/g, ' ');
+  return { teks: teks.charAt(0).toUpperCase() + teks.slice(1), warna: 'var(--muted)' };
+}
+
+function inisialisasiLog() {
+  if (!logSudahInit) {
+    logSudahInit = true;
+    logRentangCepat(6);
+    document.getElementById('logMulai').addEventListener('change', muatLog);
+    document.getElementById('logAkhir').addEventListener('change', muatLog);
+    document.getElementById('logFilterAksi').addEventListener('change', renderLog);
+    document.getElementById('logCari').addEventListener('input', renderLog);
+    return;
+  }
+  muatLog(); // selalu ambil data terbaru saat tab dibuka lagi
+}
+
+function logRentangCepat(jumlahHariMundur) {
+  var akhir = new Date();
+  var mulai = new Date();
+  mulai.setDate(mulai.getDate() - jumlahHariMundur);
+  document.getElementById('logMulai').value = toIsoDate(mulai);
+  document.getElementById('logAkhir').value = toIsoDate(akhir);
+  muatLog();
+}
+
+function muatLog() {
+  var mulaiIso = document.getElementById('logMulai').value;
+  var akhirIso = document.getElementById('logAkhir').value;
+  if (!mulaiIso || !akhirIso) return;
+  if (mulaiIso > akhirIso) {
+    document.getElementById('logRingkasan').textContent = '';
+    document.getElementById('logContainer').innerHTML = '<div class="empty"><i class="ti ti-calendar-off" aria-hidden="true"></i>Tanggal "Dari" tidak boleh lebih besar dari "Sampai".</div>';
+    return;
+  }
+
+  // 'T00:00:00' tanpa zona = waktu lokal perangkat -> diubah ke UTC agar cocok dengan kolom timestamptz
+  var awal = new Date(mulaiIso + 'T00:00:00').toISOString();
+  var akhir = new Date(akhirIso + 'T23:59:59.999').toISOString();
+
+  setLoading('loadingLog', true, 'list');
+  document.getElementById('logContainer').innerHTML = '';
+  document.getElementById('logRingkasan').textContent = '';
+
+  sb.from('activity_log').select('*')
+    .gte('waktu', awal).lte('waktu', akhir)
+    .order('waktu', { ascending: false }).limit(LOG_LIMIT)
+    .then(function (res) {
+      setLoading('loadingLog', false);
+      if (res.error) throw res.error;
+      logDataTerakhir = res.data || [];
+      isiPilihanAksiLog();
+      renderLog();
+    }).catch(function (err) {
+      setLoading('loadingLog', false);
+      document.getElementById('logContainer').innerHTML = '<div class="empty"><i class="ti ti-alert-triangle" aria-hidden="true"></i>Gagal memuat log: ' + escapeHtml(err.message || String(err)) + '</div>';
+    });
+}
+
+// Isi dropdown "Jenis Aksi" dari aksi yang benar-benar ada di data (nilai terpilih dipertahankan)
+function isiPilihanAksiLog() {
+  var sel = document.getElementById('logFilterAksi');
+  var terpilih = sel.value;
+  var ada = {};
+  logDataTerakhir.forEach(function (r) { if (r.aksi) ada[r.aksi] = true; });
+  var kodeList = Object.keys(ada).sort(function (a, b) { return infoAksiLog(a).teks.localeCompare(infoAksiLog(b).teks); });
+  var html = '<option value="">Semua aksi</option>';
+  kodeList.forEach(function (k) {
+    html += '<option value="' + escapeHtml(k) + '">' + escapeHtml(infoAksiLog(k).teks) + '</option>';
+  });
+  sel.innerHTML = html;
+  sel.value = ada[terpilih] ? terpilih : '';
+}
+
+function renderLog() {
+  var aksi = document.getElementById('logFilterAksi').value;
+  var kata = document.getElementById('logCari').value.trim().toLowerCase();
+
+  var tampil = logDataTerakhir.filter(function (r) {
+    if (aksi && r.aksi !== aksi) return false;
+    if (kata) {
+      var gabung = ((r.user_email || '') + ' ' + (r.detail || '') + ' ' + infoAksiLog(r.aksi).teks).toLowerCase();
+      if (gabung.indexOf(kata) === -1) return false;
+    }
+    return true;
+  });
+
+  var ringkas = tampil.length + ' aktivitas';
+  if (tampil.length !== logDataTerakhir.length) ringkas += ' (dari ' + logDataTerakhir.length + ' pada rentang ini)';
+  if (logDataTerakhir.length >= LOG_LIMIT) ringkas += ' · hanya ' + LOG_LIMIT + ' terbaru yang ditampilkan, persempit rentang tanggal untuk melihat yang lebih lama';
+  document.getElementById('logRingkasan').textContent = ringkas;
+
+  if (tampil.length === 0) {
+    document.getElementById('logContainer').innerHTML = '<div class="empty"><i class="ti ti-history" aria-hidden="true"></i>Tidak ada aktivitas yang cocok.</div>';
+    return;
+  }
+
+  var html = '';
+  var hariSebelumnya = '';
+  tampil.forEach(function (r) {
+    var d = new Date(r.waktu);
+    var hariIso = toIsoDate(d);
+    if (hariIso !== hariSebelumnya) {
+      html += '<div class="log-hari">' + formatTampilan(d) + '</div>';
+      hariSebelumnya = hariIso;
+    }
+    var info = infoAksiLog(r.aksi);
+    html += '<div class="log-item" style="border-left-color:' + info.warna + ';">' +
+      '<div class="log-waktu">' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + '</div>' +
+      '<div class="log-isi">' +
+        '<div class="log-aksi" style="color:' + info.warna + ';">' + escapeHtml(info.teks) + '</div>' +
+        (r.detail ? '<div class="log-detail">' + escapeHtml(r.detail) + '</div>' : '') +
+        '<div class="log-user"><i class="ti ti-user" aria-hidden="true"></i> ' + escapeHtml(r.user_email || 'tidak diketahui') + '</div>' +
+      '</div></div>';
+  });
+  document.getElementById('logContainer').innerHTML = html;
+}

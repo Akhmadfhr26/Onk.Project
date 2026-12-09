@@ -78,6 +78,7 @@ var TAB_ROLES = {
   tertunda: ['depo', 'admin'],
   dashboard: ['depo', 'admin'],
   cariobat: ['depo', 'admin'],
+  log: ['depo', 'admin'],
   tambah: ['depo', 'admin'],
   kalenderPerawat: NURSE_ROLES.concat(['admin']),
   riwayatPerawat: NURSE_ROLES.concat(['admin']),
@@ -169,6 +170,7 @@ function switchTab(nama) {
   if (nama === 'kalender') muatKalender();
   if (nama === 'cariobat' && !obatDatalistDimuat) muatDaftarObatUntukPencarian();
   if (nama === 'tambah') muatDataUntukTambah();
+  if (nama === 'log') inisialisasiLog();
 
   if (nama === 'kalenderPerawat') muatKalenderPerawat();
   if (nama === 'riwayatPerawat' && !nursePatientListDimuat) muatDaftarPasienPerawat();
