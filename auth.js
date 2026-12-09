@@ -150,6 +150,12 @@ function switchTab(nama) {
     if (btnEl) btnEl.classList.toggle('active', nama === t);
   });
 
+  // Tab Kalender memakai lebar penuh (tanpa batas 1080px) supaya kalender & daftar pasien lega.
+  var elMain = document.querySelector('.main-content');
+  var elInner = document.querySelector('.main-content-inner');
+  if (elMain) elMain.classList.toggle('lebar', nama === 'kalender');
+  if (elInner) elInner.classList.toggle('lebar', nama === 'kalender');
+
   if (nama === 'rentang') {
     if (!document.getElementById('rentangMulai').value) {
       var hariIni = new Date();
@@ -167,7 +173,10 @@ function switchTab(nama) {
   if (nama === 'riwayat' && !patientListDimuat) muatDaftarPasien();
   if (nama === 'tertunda' && !tertundaDimuat) muatPasienTertunda();
   if (nama === 'dashboard' && !dashboardDimuat) muatDashboard();
-  if (nama === 'kalender') muatKalender();
+  if (nama === 'kalender') {
+    aturPanelKalender(false); // tiap kali tab dibuka: belum ada tanggal dipilih, daftar pasien disembunyikan
+    muatKalender();
+  }
   if (nama === 'cariobat' && !obatDatalistDimuat) muatDaftarObatUntukPencarian();
   if (nama === 'tambah') muatDataUntukTambah();
   if (nama === 'log') inisialisasiLog();

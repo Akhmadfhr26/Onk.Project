@@ -39,6 +39,7 @@
 var tanggalAktif = new Date();
 var bulanKalenderAktif = new Date();
 var kalHariDataTerakhir = {};
+var kalPanelDibuka = false; // true hanya setelah user memilih tanggal (klik / loncat / hari ini)
 var pasienListTerakhirTanggal = [];
 var tanggalTerakhirUntukTertunda = '';
 var patientListDimuat = false;
@@ -557,7 +558,7 @@ function renderKalenderGrid(tahun, bulan, hariData) {
   var hariPertama = new Date(tahun, bulan - 1, 1).getDay();
   var hariIni = new Date();
   var isBulanIni = (hariIni.getFullYear() === tahun && (hariIni.getMonth() + 1) === bulan);
-  var isBulanTerpilih = (tanggalAktif.getFullYear() === tahun && (tanggalAktif.getMonth() + 1) === bulan);
+  var isBulanTerpilih = kalPanelDibuka && (tanggalAktif.getFullYear() === tahun && (tanggalAktif.getMonth() + 1) === bulan);
 
   var html = '';
   for (var i = 0; i < hariPertama; i++) html += '<div class="kal-cell kosong"></div>';
@@ -599,7 +600,19 @@ function infoStatusTeks(s, kode) {
   return '';
 }
 
+// Buka/tutup panel daftar pasien di samping kalender.
+function aturPanelKalender(buka) {
+  kalPanelDibuka = !!buka;
+  var lay = document.querySelector('#tabKalender .kal-layout');
+  if (lay) lay.classList.toggle('ada-detail', kalPanelDibuka);
+}
+function tutupPanelKalender() {
+  aturPanelKalender(false);
+  renderKalenderGrid(bulanKalenderAktif.getFullYear(), bulanKalenderAktif.getMonth() + 1, kalHariDataTerakhir);
+}
+
 function muatDetailTanggal() {
+  aturPanelKalender(true);
   document.getElementById('kalTanggalJump').value = toIsoDate(tanggalAktif);
   document.getElementById('kalDetailLabel').innerText = formatTampilan(tanggalAktif);
   setLoading('loadingKalDetail', true, 'list');

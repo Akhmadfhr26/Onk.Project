@@ -99,6 +99,7 @@
               <div class="kal-bulan-label" id="kalBulanLabel">Memuat...</div>
               <button onclick="gantiBulanKalender(1)">›</button>
             </div>
+            <div class="kal-hint"><i class="ti ti-hand-click" aria-hidden="true"></i> Klik salah satu tanggal untuk melihat daftar pasien.</div>
             <div class="kal-grid" id="kalHariLabelRow"></div>
             <div class="kal-grid" id="kalGrid" style="margin-top:4px;"></div>
             <div id="loadingKalender" class="loading-msg">Memuat...</div>
@@ -106,7 +107,10 @@
           </div>
 
           <div class="kal-right" id="kalRightPanel">
-            <div id="kalDetailLabel" class="kal-detail-label"></div>
+            <div class="kal-right-head">
+              <div id="kalDetailLabel" class="kal-detail-label"></div>
+              <button type="button" class="kal-tutup" onclick="tutupPanelKalender()" aria-label="Tutup daftar jadwal" title="Tutup"><i class="ti ti-x" aria-hidden="true"></i></button>
+            </div>
             <div id="loadingKalDetail" class="loading-msg">Memuat jadwal...</div>
             <div id="loadingKalDetailSkeleton" class="skel-container" style="display:none;"></div>
             <div id="kalDetailContainer"></div>
